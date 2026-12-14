@@ -28,18 +28,59 @@ All notable changes to this project will be documented in this file.
 - A long relative path that qualifies for the extended-length retry is resolved
   before the retry, so a relative path under a UNC working directory is retried
   as `\\?\UNC\server\share\...`.
-
+- When `BufferedFileWriter.Close` encounters both a flush error and a
+  file-close error, it reports the close error only after releasing the lock, so
+  an internal logger that writes through the same writer cannot deadlock it.
 - `ConcurrentFileWriter` no longer logs a permanent aggregate flush error on
   every flush tick. The timer reports the first one once and stops scheduling;
   a tick that follows a synchronous write failure stays silent, because that
   error was already returned to its caller. Later `Write` and `Close` calls keep
   returning the original error.
-
+- `RotatingFileWriter` no longer reports rotation errors through the internal
+  logger while holding its lock, so an internal logger that writes through the
+  same writer cannot deadlock it. The main rotation error is still returned
+  from `Write` unchanged, but the writer no longer logs it as well:
+  `Handler.Handle` reports it once, like any other write error, the internal
+  logger's own Handlers never report it, and a direct `Write` call outside a
+  Handler only gets it returned. Backup rename errors do not
+  fail the write; they are queued, at most 256 at a time (more are dropped),
+  and the writer's background goroutine reports them after releasing the lock.
+  `Close` reports the ones still queued after closing the file. Backup errors
+  raised while the background goroutine is reporting, including those of
+  rotations caused by an internal logger writing the report through the same
+  writer, wait for the next queued backup error or `Close` instead of starting
+  another report, so reporting cannot feed itself. If every report rotates
+  again (a `maxSize` smaller than one internal log record) and the backup
+  failure persists, each later rotation may still report up to 256 queued
+  errors. Not covered: a Write error, including a main rotation or buffered
+  write error, that a wrapping writer discards before it reaches its caller or
+  Handler is not reported; direct Write callers and Handlers are responsible for
+  reporting errors they receive. A writer that calls back into a golog Handler
+  while holding its own lock must not be the internal logger's writer, because
+  it can deadlock as before; an internal logger whose writer forwards records to
+  a normal golog logger with a failing writer recurses, but at most 64 reports
+  are in flight at once, so the recursion stops instead of overflowing the
+  stack (a burst of more than 64 concurrent reports drops the excess); and
+  panics or `runtime.Goexit` in writers get no special handling. A schedule
+  report callback must not synchronously reenter the same writer's `Close`:
+  `Close` waits for schedule to exit and therefore waits for itself. If a
+  custom writer calls `runtime.Goexit` while schedule is reporting a batch,
+  schedule may terminate after taking the batch, dropping its remaining errors,
+  and `Close` waits forever.
+- A partial `bufio.Writer` failure that reaches the rotation threshold returns
+  the original write error when there is one, and the Handler reports it once.
+  The write also cancels the pending timer flush of that failed buffer, so the
+  timer cannot report the same latched error again.
 - `ConcurrentFileWriter` no longer rescans empty shard buffers in a tight loop
   when the queue is full but the admitted writer has not published its bytes
   yet. A blocked `Write` now returns the drain right and sleeps until a shard
   publication, released queue budget, the first drain error or `Close` wakes it;
   one publication resumes every waiter, without polling or a timer.
+- `BufferedFileWriter`, `RotatingFileWriter`, and `TimedRotatingFileWriter`
+  now claim a sticky `bufio.Writer` error when `Write` returns it, so their
+  timers do not report that error again for the same buffer generation. `Close`
+  still returns the error; a later `Handler.Close` may separately report that
+  `Close` result.
 
 ### Changed
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,6 +232,69 @@ func TestBufferedFileWriter(t *testing.T) {
 	}
 }
 
+// TestBufferedFileWriterCloseReportsSecondaryErrorOnce drives a Close where
+// the buffer flush fails and the underlying file is already closed, so both
+// the flush and the file close fail. Close must return the flush error, report
+// the secondary close error exactly once, and must not log while holding the
+// writer lock: the internal logger writes through the same writer, which would
+// deadlock. A second Close must return the recorded error without reporting
+// again.
+func TestBufferedFileWriterCloseReportsSecondaryErrorOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.log")
+	w, err := NewBufferedFileWriter(path, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	flushErr := errors.New("controlled buffered flush failure")
+	w.lock.Lock()
+	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
+	if _, err := w.buffer.Write([]byte("pending")); err != nil {
+		w.lock.Unlock()
+		t.Fatal(err)
+	}
+	f := w.file
+	w.lock.Unlock()
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	closeErr := f.Close()
+	if closeErr == nil {
+		t.Skip("the platform does not report an error when closing a closed file")
+	}
+
+	capture := &captureWriter{}
+	internal := NewLoggerWithWriter(w) // the same writer is part of the internal logger
+	internal.handlers[0].AddWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	// Do not close the internal logger: the same writer's Close is what this
+	// test exercises, and a failed attempt must not block cleanup.
+	defer SetInternalLogger(oldLogger)
+
+	done := make(chan error, 1)
+	go func() { done <- w.Close() }()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, flushErr) {
+			t.Fatalf("Close returned %v, expected the flush error %v", err, flushErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked while reporting the secondary close error")
+	}
+
+	if got := strings.Count(capture.String(), closeErr.Error()); got != 1 {
+		t.Fatalf("internal logger recorded the secondary close error %d times, expected once: %q", got, capture.String())
+	}
+
+	if err := w.Close(); !errors.Is(err, flushErr) {
+		t.Fatalf("second Close returned %v, expected the recorded flush error %v", err, flushErr)
+	}
+	if got := strings.Count(capture.String(), closeErr.Error()); got != 1 {
+		t.Fatalf("second Close recorded the secondary close error again (%d times): %q", got, capture.String())
+	}
+}
+
 func TestRotatingFileWriter(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.log")
@@ -311,6 +375,1539 @@ func TestRotatingFileWriter(t *testing.T) {
 type writeResult struct {
 	n   int
 	err error
+}
+
+// writeWithTimeout runs one RotatingFileWriter.Write with a deadline, so a
+// lock-order regression fails the test instead of hanging it.
+func writeWithTimeout(t *testing.T, w *RotatingFileWriter, p []byte) (int, error) {
+	t.Helper()
+
+	done := make(chan writeResult, 1)
+	go func() {
+		n, err := w.Write(p)
+		done <- writeResult{n: n, err: err}
+	}()
+
+	select {
+	case result := <-done:
+		return result.n, result.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write deadlocked while reporting a rotation error")
+		return 0, nil
+	}
+}
+
+// prepareFailingBackups lays out path.1 and path.2 as files and path.3 as a
+// directory, so a descending rotation move of .2 onto .3 fails while the other
+// moves and the main rename can still proceed. It returns the error the writer
+// will encounter, obtained by attempting the same move once.
+func prepareFailingBackups(t *testing.T, path string) error {
+	t.Helper()
+
+	if err := os.WriteFile(path+".1", []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".2", []byte("two"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".3", 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	err := os.Rename(path+".2", path+".3")
+	if err == nil {
+		t.Skip("the platform allows renaming a file over a directory")
+	}
+	return err
+}
+
+// waitForCount polls content until want appears exactly n times, failing the
+// test after a bounded wait. It returns early only on an exact match, so a
+// count that overshoots n is reported when the wait expires.
+func waitForCount(t *testing.T, content func() string, want string, n int) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := strings.Count(content(), want)
+		if got == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%q appears %d times, expected %d: %q", want, got, n, content())
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// stopFileWriterSchedule stops the schedule goroutine before a test injects a
+// buffer or performs a synchronous Write. Its cleanup resumes the goroutine
+// first, so a later writer Close cannot wait forever if the test fails, skips,
+// or panics before calling resume. The schedule argument preserves the
+// concrete writer variant when an embedded BufferedFileWriter is passed.
+func stopFileWriterSchedule(t *testing.T, w *BufferedFileWriter, schedule func()) (resume func()) {
+	t.Helper()
+
+	resumed := false
+	resume = func() {
+		if resumed {
+			return
+		}
+		go schedule()
+		resumed = true
+	}
+	t.Cleanup(resume)
+
+	close(w.stopChan)
+	<-w.stoppedChan
+	w.stopChan = make(chan struct{})
+	w.stoppedChan = make(chan struct{})
+	return resume
+}
+
+// requireCountStableFor checks a report count throughout a bounded timer
+// window. It lets timer tests wait for their deadline without depending on one
+// fixed scheduler sleep.
+func requireCountStableFor(t *testing.T, content func() string, want string, n int, duration time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(duration)
+	for {
+		if got := strings.Count(content(), want); got != n {
+			t.Fatalf("%q appears %d times, expected %d: %q", want, got, n, content())
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// closeWithTimeout runs one RotatingFileWriter.Close with a deadline, so a
+// lock-order regression fails the test instead of hanging it.
+func closeWithTimeout(t *testing.T, w *RotatingFileWriter) error {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() { done <- w.Close() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked while reporting backup errors")
+		return nil
+	}
+}
+
+// handleWithTimeout runs one Handler.Handle with a deadline.
+func handleWithTimeout(t *testing.T, h *Handler, r *Record) bool {
+	t.Helper()
+
+	done := make(chan bool, 1)
+	go func() { done <- h.Handle(r) }()
+	select {
+	case handled := <-done:
+		return handled
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handle deadlocked while reporting a rotation error")
+		return false
+	}
+}
+
+// pendingBackupErrs returns the number of queued backup errors and whether the
+// schedule goroutine is reporting a batch.
+func pendingBackupErrs(w *RotatingFileWriter) (int, bool) {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	return len(w.backupErrs), w.reportingBackupErrs
+}
+
+// blockingInternalWriter records internal log records. Its first Write
+// signals entered and blocks until release is closed, so a test can hold the
+// schedule goroutine inside a report.
+type blockingInternalWriter struct {
+	lockedCaptureWriter
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingInternalWriter() *blockingInternalWriter {
+	return &blockingInternalWriter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *blockingInternalWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return w.lockedCaptureWriter.Write(p)
+}
+
+// TestRotatingFileWriterSameWriterBackupErrorRecursionBound installs the
+// rotating writer itself in the internal logger, with maxSize 1 and a backup
+// move that fails on every rotation. Each report is written through the writer
+// and rotates it again, raising one more backup error. The report must not
+// deadlock, must not wake the schedule goroutine for the error its own report
+// caused, and Close must report that last error once after closing the file.
+func TestRotatingFileWriterSameWriterBackupErrorRecursionBound(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	backupErr := prepareFailingBackups(t, path)
+
+	w, err := NewRotatingFileWriter(path, 1, 3, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	capture := &lockedCaptureWriter{}
+	internal := NewLoggerWithWriter(w) // the same writer is part of the internal logger
+	internal.handlers[0].AddWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	defer SetInternalLogger(oldLogger)
+
+	// The backup failure is not a write failure: the record was accepted and
+	// the main file rotated, so Write reports success.
+	n, err := writeWithTimeout(t, w, []byte("x"))
+	if n != 1 || err != nil {
+		t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, err)
+	}
+	waitForCount(t, capture.String, backupErr.Error(), 1)
+
+	// The report rotated the writer and queued exactly one new backup error,
+	// which must stay pending instead of feeding another report.
+	time.Sleep(flushDuration * 3)
+	requireCount(t, capture.String(), backupErr.Error(), 1)
+	if pending, reporting := pendingBackupErrs(w); pending != 1 || reporting {
+		t.Fatalf("pending backup errors = %d, reporting = %t; expected 1, false", pending, reporting)
+	}
+
+	// The first rotation moved "x" to .1, the report's rotation moved it to .2
+	// and the report line to .1, then reopened the main file empty.
+	if content, err := os.ReadFile(path); err != nil || len(content) != 0 {
+		t.Fatalf("main file content is %q, err %v, expected an empty reopened file", content, err)
+	}
+	if content, err := os.ReadFile(path + ".2"); err != nil || string(content) != "x" {
+		t.Errorf(".2 content is %q, err %v, expected the first record %q", content, err, "x")
+	}
+	if content, err := os.ReadFile(path + ".1"); err != nil || strings.Count(string(content), backupErr.Error()) != 1 {
+		t.Errorf(".1 content %q, err %v, expected the reported backup error once", content, err)
+	}
+
+	// Close reports the pending error; its write through the closed writer
+	// returns os.ErrClosed, which the internal Handler does not report.
+	if err := closeWithTimeout(t, w); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 2)
+	requireCount(t, capture.String(), os.ErrClosed.Error(), 0)
+	if pending, _ := pendingBackupErrs(w); pending != 0 {
+		t.Fatalf("Close left %d backup errors pending", pending)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 2)
+}
+
+// TestRotatingFileWriterReportsBackupErrorsAsynchronously checks that Write
+// returns before its backup error is reported, that the schedule goroutine
+// reports every backup error exactly once, and that Close does not report them
+// again.
+func TestRotatingFileWriterReportsBackupErrorsAsynchronously(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	backupErr := prepareFailingBackups(t, path)
+
+	w, err := NewRotatingFileWriter(path, 1, 3, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	capture := newBlockingInternalWriter()
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	defer SetInternalLogger(oldLogger)
+
+	// A synchronous report would block this Write in the internal writer.
+	n, err := writeWithTimeout(t, w, []byte("x"))
+	if n != 1 || err != nil {
+		t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, err)
+	}
+	select {
+	case <-capture.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the schedule goroutine did not report the backup error")
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 0)
+	close(capture.release)
+	waitForCount(t, capture.String, backupErr.Error(), 1)
+
+	for i := 2; i <= 3; i++ {
+		if n, err := writeWithTimeout(t, w, []byte("x")); n != 1 || err != nil {
+			t.Fatalf("Write %d returned (%d, %v), expected (1, nil)", i, n, err)
+		}
+		waitForCount(t, capture.String, backupErr.Error(), i)
+	}
+
+	if err := closeWithTimeout(t, w); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 3)
+}
+
+// TestRotatingFileWriterPendingBackupErrorsCap holds the schedule goroutine in
+// its first report while 300 more rotations fail a backup move. The writer
+// keeps maxPendingBackupErrors of them, drops the rest, does not wake the busy
+// reporter, and Close reports exactly the kept ones.
+func TestRotatingFileWriterPendingBackupErrorsCap(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	backupErr := prepareFailingBackups(t, path)
+
+	w, err := NewRotatingFileWriter(path, 1, 3, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	capture := newBlockingInternalWriter()
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	defer SetInternalLogger(oldLogger)
+
+	if n, err := writeWithTimeout(t, w, []byte("x")); n != 1 || err != nil {
+		t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, err)
+	}
+	select {
+	case <-capture.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the schedule goroutine did not report the backup error")
+	}
+
+	const writes = 300
+	for i := 0; i < writes; i++ {
+		if n, err := writeWithTimeout(t, w, []byte("x")); n != 1 || err != nil {
+			t.Fatalf("Write %d returned (%d, %v), expected (1, nil)", i, n, err)
+		}
+	}
+	if pending, reporting := pendingBackupErrs(w); pending != maxPendingBackupErrors || !reporting {
+		t.Fatalf("pending backup errors = %d, reporting = %t; expected %d, true", pending, reporting, maxPendingBackupErrors)
+	}
+
+	close(capture.release)
+	waitForCount(t, capture.String, backupErr.Error(), 1)
+	time.Sleep(flushDuration * 3)
+	requireCount(t, capture.String(), backupErr.Error(), 1)
+	if pending, reporting := pendingBackupErrs(w); pending != maxPendingBackupErrors || reporting {
+		t.Fatalf("pending backup errors = %d, reporting = %t; expected %d, false", pending, reporting, maxPendingBackupErrors)
+	}
+
+	if err := closeWithTimeout(t, w); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 1+maxPendingBackupErrors)
+}
+
+// TestRotatingFileWriterReportsWithoutHoldingLock checks every path that
+// reports a RotatingFileWriter error through the internal logger: the
+// schedule goroutine's backup report, Close's pending report, and a Handler
+// reporting the returned main error. The internal writer tries the rotating
+// writer's lock on each record and fails the test if it is held.
+func TestRotatingFileWriterReportsWithoutHoldingLock(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	backupPath := filepath.Join(t.TempDir(), "backup.log")
+	backupErr := prepareFailingBackups(t, backupPath)
+	backupWriter, err := NewRotatingFileWriter(backupPath, 1, 3, BufferSize(1024))
+	requireFileWriter(t, err)
+	mainWriter, mainPath := newMainFailRotatingWriter(t)
+
+	var mu sync.Mutex
+	var records []string
+	var heldLocks int
+	checked := []*RotatingFileWriter{backupWriter, mainWriter}
+	internalWriter := writeFunc(func(p []byte) (int, error) {
+		for _, w := range checked {
+			if w.lock.TryLock() {
+				w.lock.Unlock()
+			} else {
+				mu.Lock()
+				heldLocks++
+				mu.Unlock()
+			}
+		}
+		mu.Lock()
+		records = append(records, string(p))
+		mu.Unlock()
+		return len(p), nil
+	})
+	content := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(records, "")
+	}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(internalWriter))
+	defer SetInternalLogger(oldLogger)
+
+	// Schedule goroutine report.
+	if n, err := writeWithTimeout(t, backupWriter, []byte("x")); n != 1 || err != nil {
+		t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, err)
+	}
+	waitForCount(t, content, backupErr.Error(), 1)
+
+	// Close report of an error queued without waking the schedule goroutine.
+	closePending := errors.New("pending backup error reported by Close")
+	backupWriter.lock.Lock()
+	backupWriter.backupErrs = append(backupWriter.backupErrs, closePending)
+	backupWriter.lock.Unlock()
+	if err := closeWithTimeout(t, backupWriter); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, content(), closePending.Error(), 1)
+
+	// Handler report of the returned main error.
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(mainWriter)
+	if !handleWithTimeout(t, h, &Record{level: InfoLevel, message: "x", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	requireCount(t, content(), mainPath+".1", 1)
+
+	mu.Lock()
+	held, total := heldLocks, len(records)
+	mu.Unlock()
+	if total != 3 {
+		t.Fatalf("internal logger recorded %d records, expected 3: %q", total, content())
+	}
+	if held != 0 {
+		t.Fatalf("%d internal log records were written while a rotating writer lock was held", held)
+	}
+}
+
+// TestRotatingFileWriterSameWriterMainError covers a main rename failure
+// (path.1 is a directory) with the same writer installed in the internal
+// logger. Write returns the original *os.LinkError without reporting it; a
+// Handler reports it exactly once, and the internal logger's write of that
+// report returns os.ErrClosed, which the internal Handler does not report.
+func TestRotatingFileWriterSameWriterMainError(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	for _, viaHandler := range []bool{false, true} {
+		name := "direct"
+		if viaHandler {
+			name = "handler"
+		}
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.log")
+			if err := os.Mkdir(path+".1", 0700); err != nil {
+				t.Fatal(err)
+			}
+
+			w, err := NewRotatingFileWriter(path, 1, 1, BufferSize(1024))
+			requireFileWriter(t, err)
+
+			capture := &lockedCaptureWriter{}
+			internal := NewLoggerWithWriter(w) // the same writer is part of the internal logger
+			internal.handlers[0].AddWriter(capture)
+			oldLogger := internalLogger
+			SetInternalLogger(internal)
+			defer SetInternalLogger(oldLogger)
+
+			var n int
+			if viaHandler {
+				forwarder := &recordingForwarder{RotatingFileWriter: w}
+				h := NewHandler(InfoLevel, ParseFormat("%m"))
+				h.AddWriter(forwarder)
+				if !handleWithTimeout(t, h, &Record{level: InfoLevel, message: "x", tm: now()}) {
+					t.Fatal("handler ignored an info record")
+				}
+				if forwarder.writes != 1 {
+					t.Fatalf("the Handler wrote %d times, expected once", forwarder.writes)
+				}
+				n, err = forwarder.n, forwarder.err
+			} else {
+				n, err = writeWithTimeout(t, w, []byte("x\n"))
+			}
+			if n != 2 {
+				t.Errorf("Write returned %d bytes, expected 2", n)
+			}
+			linkErr, ok := err.(*os.LinkError)
+			if !ok {
+				t.Fatalf("Write returned %T, expected the original *os.LinkError", err)
+			}
+			if linkErr.Old != path || linkErr.New != path+".1" {
+				t.Errorf("LinkError paths are (%q, %q), expected (%q, %q)", linkErr.Old, linkErr.New, path, path+".1")
+			}
+			want := 0
+			if viaHandler {
+				want = 1
+			}
+			requireCount(t, capture.String(), linkErr.Error(), want)
+			requireCount(t, capture.String(), os.ErrClosed.Error(), 0)
+
+			// The buffer was flushed before the rename failed, so the record is
+			// in the file that could not be renamed.
+			content, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != "x\n" {
+				t.Errorf("main file content is %q, expected %q", content, "x\n")
+			}
+
+			if err := closeWithTimeout(t, w); err != nil {
+				t.Fatal(err)
+			}
+			requireCount(t, capture.String(), linkErr.Error(), want)
+		})
+	}
+}
+
+// TestRotatingFileWriterHandlerReportsMainErrorOnce checks that the Handler
+// reports the main rotation error once when its Write also returns it.
+func TestRotatingFileWriterHandlerReportsMainErrorOnce(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.Mkdir(path+".1", 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	capture := &captureWriter{}
+	internal := NewLoggerWithWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	defer SetInternalLogger(oldLogger)
+
+	w, err := NewRotatingFileWriter(path, 1, 1, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(w)
+	if !h.Handle(&Record{level: InfoLevel, message: "x", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+
+	if got := strings.Count(capture.String(), path+".1"); got != 1 {
+		t.Fatalf("internal logger recorded the main error %d times, expected once: %q", got, capture.String())
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "x\n" {
+		t.Errorf("main file content is %q, expected %q", content, "x\n")
+	}
+
+	h.Close()
+}
+
+// writeFunc adapts a function to io.WriteCloser, so a test can inject Write
+// behavior without a named wrapper type.
+type writeFunc func([]byte) (int, error)
+
+func (f writeFunc) Write(p []byte) (int, error) { return f(p) }
+func (f writeFunc) Close() error                { return nil }
+
+// requireCount checks that want appears exactly n times in content.
+func requireCount(t *testing.T, content, want string, n int) {
+	t.Helper()
+	if got := strings.Count(content, want); got != n {
+		t.Fatalf("%q appears %d times, expected %d: %q", want, got, n, content)
+	}
+}
+
+// newMainFailRotatingWriter returns a writer whose first write rotates into a
+// directory, so the main rename fails with a real *os.LinkError.
+func newMainFailRotatingWriter(t *testing.T) (*RotatingFileWriter, string) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.Mkdir(path+".1", 0700); err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewRotatingFileWriter(path, 1, 1, BufferSize(1024))
+	requireFileWriter(t, err)
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return w, path
+}
+
+// multiWriteError is a test-only multi-error so the suite can exercise the
+// Unwrap() []error shape while the module stays at Go 1.19.
+type multiWriteError []error
+
+func (e multiWriteError) Error() string {
+	msgs := make([]string, len(e))
+	for i, err := range e {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
+}
+
+func (e multiWriteError) Unwrap() []error { return e }
+
+// TestLogErrorKeepsMultiErrorWhole checks that a merged writer error keeps its
+// original text and is logged once as a whole.
+func TestLogErrorKeepsMultiErrorWhole(t *testing.T) {
+	capture := &captureWriter{}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	err := fmt.Errorf("plain context: %w", multiWriteError{
+		errors.New("first failure"),
+		errors.New("second failure"),
+	})
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(&errorReturningWriter{err: err})
+	if !h.Handle(&Record{level: InfoLevel, message: "x", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	requireCount(t, capture.String(), err.Error(), 1)
+}
+
+// TestLogErrorBoundsRecursionThroughForwardingWriter covers an internal logger
+// whose writer forwards every record to a normal logger with a failing writer:
+// each report fails again and reports again. The in-flight bound must stop the
+// recursion after maxLogErrorsInFlight nested reports instead of overflowing
+// the stack, and the counter must be back to zero afterwards.
+func TestLogErrorBoundsRecursionThroughForwardingWriter(t *testing.T) {
+	var failures atomic.Int32
+	failing := NewHandler(InfoLevel, ParseFormat("%m"))
+	failing.AddWriter(writeFunc(func([]byte) (int, error) {
+		failures.Add(1)
+		return 0, errors.New("disk full")
+	}))
+	normal := NewLogger(InfoLevel)
+	normal.AddHandler(failing)
+
+	internal := NewLogger(InfoLevel)
+	forward := NewHandler(InfoLevel, ParseFormat("%m"))
+	forward.AddWriter(writeFunc(func(p []byte) (int, error) {
+		normal.Log(ErrorLevel, "", 0, string(p))
+		return len(p), nil
+	}))
+	internal.AddHandler(forward)
+
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	normal.Log(InfoLevel, "", 0, "first record")
+
+	// The first write fails, then every admitted report writes once more.
+	if got, want := failures.Load(), int32(1+maxLogErrorsInFlight); got != want {
+		t.Errorf("failing writer was called %d times, expected %d", got, want)
+	}
+	if got := logErrorsInFlight.Load(); got != 0 {
+		t.Errorf("%d logError calls are still counted in flight", got)
+	}
+
+	// The bound is released, so a later independent report still goes through.
+	failures.Store(0)
+	normal.Log(InfoLevel, "", 0, "second record")
+	if got, want := failures.Load(), int32(1+maxLogErrorsInFlight); got != want {
+		t.Errorf("second record: failing writer was called %d times, expected %d", got, want)
+	}
+}
+
+// TestLogErrorDropsReportsBeyondInFlightBound pins down the cost of the
+// in-flight bound: it is shared by all goroutines, so while
+// maxLogErrorsInFlight reports are blocked in a slow internal writer, another
+// goroutine's report is dropped without reaching the writer, and reporting
+// resumes once they finish.
+func TestLogErrorDropsReportsBeyondInFlightBound(t *testing.T) {
+	release := make(chan struct{})
+	var writes atomic.Int32
+	internal := NewLogger(InfoLevel)
+	blocking := NewHandler(InfoLevel, ParseFormat("%m"))
+	blocking.AddWriter(writeFunc(func(p []byte) (int, error) {
+		writes.Add(1)
+		<-release
+		return len(p), nil
+	}))
+	internal.AddHandler(blocking)
+
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	var wg sync.WaitGroup
+	wg.Add(maxLogErrorsInFlight)
+	for i := 0; i < maxLogErrorsInFlight; i++ {
+		go func() {
+			defer wg.Done()
+			logError(errors.New("blocked report"))
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for writes.Load() < maxLogErrorsInFlight {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("only %d reports reached the internal writer, expected %d", writes.Load(), maxLogErrorsInFlight)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	logError(errors.New("dropped report")) // returns at once: the bound is full
+	if got := writes.Load(); got != maxLogErrorsInFlight {
+		t.Errorf("internal writer received %d reports, expected the extra one to be dropped", got)
+	}
+
+	close(release)
+	wg.Wait()
+	if got := logErrorsInFlight.Load(); got != 0 {
+		t.Fatalf("%d logError calls are still counted in flight", got)
+	}
+	logError(errors.New("later report"))
+	if got, want := writes.Load(), int32(maxLogErrorsInFlight+1); got != want {
+		t.Errorf("internal writer received %d reports, expected %d after the bound was released", got, want)
+	}
+}
+
+// uncomparableError is an error value whose dynamic type cannot be compared, so
+// a writer that tests errors with == would panic on it.
+type uncomparableError struct {
+	message string
+	extra   []int
+}
+
+func (e uncomparableError) Error() string { return e.message }
+
+// partialFailWriter accepts n bytes and returns a fixed error, so bufio.Write
+// reports a real partial failure with 0 < n < len(p) and latches the error for
+// the rotation that follows.
+type partialFailWriter struct {
+	n   int
+	err error
+}
+
+func (w *partialFailWriter) Write(p []byte) (int, error) {
+	n := w.n
+	if n > len(p) {
+		n = len(p)
+	}
+	return n, w.err
+}
+
+// TestRotatingFileWriterPartialWriteAtThresholdReportsOnce covers a partial
+// bufio.Write failure that reaches the rotation threshold. rotate's first Flush
+// returns the same sticky error. Write returns the original uncomparable value
+// without reporting it, and a Handler reports it exactly once.
+func TestRotatingFileWriterPartialWriteAtThresholdReportsOnce(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	sticky := uncomparableError{message: "partial buffered failure", extra: []int{1}}
+	newWriter := func(t *testing.T) *RotatingFileWriter {
+		t.Helper()
+		w, err := NewRotatingFileWriter(filepath.Join(t.TempDir(), "test.log"), 4, 1, BufferSize(1024))
+		requireFileWriter(t, err)
+		t.Cleanup(func() { w.Close() })
+		w.lock.Lock()
+		w.buffer = bufio.NewWriterSize(&partialFailWriter{n: 5, err: sticky}, 8)
+		w.lock.Unlock()
+		return w
+	}
+	newCapture := func(t *testing.T) *captureWriter {
+		t.Helper()
+		capture := &captureWriter{}
+		oldLogger := internalLogger
+		SetInternalLogger(NewLoggerWithWriter(capture))
+		t.Cleanup(func() { SetInternalLogger(oldLogger) })
+		return capture
+	}
+
+	t.Run("direct", func(t *testing.T) {
+		capture := newCapture(t)
+		w := newWriter(t)
+
+		n, err := writeWithTimeout(t, w, []byte("0123456789abcdef"))
+		if n != 5 {
+			t.Errorf("Write wrote %d bytes, expected 5", n)
+		}
+		if err == nil || err.Error() != sticky.Error() {
+			t.Fatalf("Write returned %v, expected the sticky write error %q", err, sticky.Error())
+		}
+		if _, ok := err.(uncomparableError); !ok {
+			t.Errorf("Write returned %T, expected the original uncomparableError", err)
+		}
+		requireCount(t, capture.String(), sticky.Error(), 0)
+	})
+
+	t.Run("handler", func(t *testing.T) {
+		capture := newCapture(t)
+		w := newWriter(t)
+		forwarder := &recordingForwarder{RotatingFileWriter: w}
+		h := NewHandler(InfoLevel, ParseFormat("%m"))
+		h.AddWriter(forwarder)
+		if !h.Handle(&Record{level: InfoLevel, message: "0123456789abcdef", tm: now()}) {
+			t.Fatal("handler ignored an info record")
+		}
+		if forwarder.n != 5 {
+			t.Errorf("handler write wrote %d bytes, expected 5", forwarder.n)
+		}
+		if _, ok := forwarder.err.(uncomparableError); !ok {
+			t.Fatalf("Handler received %T, expected the original uncomparableError", forwarder.err)
+		}
+		requireCount(t, capture.String(), sticky.Error(), 1)
+	})
+}
+
+// TestLogErrorReportsTypedNilWithoutUnwrap covers a non-nil error interface
+// holding a nil *net.OpError returned to a Handler. logError reports its
+// nil-safe Error() text once and does not call Unwrap on the nil receiver.
+func TestLogErrorReportsTypedNilWithoutUnwrap(t *testing.T) {
+	var opErr *net.OpError
+	var typedNil error = opErr
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "direct", err: typedNil},
+		{name: "wrapped", err: fmt.Errorf("write: %w", typedNil)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &captureWriter{}
+			oldLogger := internalLogger
+			SetInternalLogger(NewLoggerWithWriter(capture))
+			t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+			h := NewHandler(InfoLevel, ParseFormat("%m"))
+			h.AddWriter(&errorReturningWriter{err: tc.err})
+			if !h.Handle(&Record{level: InfoLevel, message: "x", tm: now()}) {
+				t.Fatal("handler ignored an info record")
+			}
+			requireCount(t, capture.String(), tc.err.Error(), 1)
+		})
+	}
+}
+
+// TestRotatingFileWriterTimerDoesNotRepeatFlushError covers a small write that
+// arms the flush timer, followed by a write that fails or reaches the threshold
+// and rotates. The second Write returns the sticky error without reporting it,
+// and the timer must not report it either after the failed rotate cancels the
+// pending flush.
+func TestRotatingFileWriterTimerDoesNotRepeatFlushError(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	cases := []struct {
+		name    string
+		sticky  error
+		sink    func(error) io.Writer
+		payload []byte
+		wantN   int
+	}{
+		{
+			name:   "partial write",
+			sticky: uncomparableError{message: "timer sticky failure", extra: []int{1}},
+			sink: func(err error) io.Writer {
+				return &partialFailWriter{n: 5, err: err}
+			},
+			payload: []byte("0123456789abcdef"),
+		},
+		{
+			name:   "rotate flush",
+			sticky: errors.New("timer rotate flush failure"),
+			sink: func(err error) io.Writer {
+				return &alwaysFailWriter{err: err}
+			},
+			payload: []byte("bcd"),
+			wantN:   3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &lockedCaptureWriter{}
+			oldLogger := internalLogger
+			SetInternalLogger(NewLoggerWithWriter(capture))
+			t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+			w, err := NewRotatingFileWriter(filepath.Join(t.TempDir(), "test.log"), 4, 1, BufferSize(1024))
+			requireFileWriter(t, err)
+			t.Cleanup(func() { w.Close() })
+
+			w.lock.Lock()
+			w.buffer = bufio.NewWriterSize(tc.sink(tc.sticky), 8)
+			w.lock.Unlock()
+
+			// The small write fits the buffer and arms the flush timer.
+			if n, err := w.Write([]byte("a")); n != 1 || err != nil {
+				t.Fatalf("first Write returned (%d, %v), expected (1, nil)", n, err)
+			}
+
+			n, err := writeWithTimeout(t, w, tc.payload)
+			if n == 0 || (tc.wantN > 0 && n != tc.wantN) || err == nil || err.Error() != tc.sticky.Error() {
+				t.Fatalf("second Write returned (%d, %v), expected a partial write with %q", n, err, tc.sticky)
+			}
+			w.lock.Lock()
+			updated := w.updated
+			w.lock.Unlock()
+			if updated {
+				t.Error("the failed rotate left a pending flush notification")
+			}
+			requireCount(t, capture.String(), tc.sticky.Error(), 0)
+
+			time.Sleep(flushDuration * 3)
+			requireCount(t, capture.String(), tc.sticky.Error(), 0)
+		})
+	}
+}
+
+// TestRotatingFileWriterBufferedWriteErrorReportsOnce checks a buffered write
+// failure below the rotation threshold. The Handler reports the returned error,
+// the pending timer flush stays silent, and Close still returns the same error.
+func TestRotatingFileWriterBufferedWriteErrorReportsOnce(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	sticky := uncomparableError{message: "buffered write failure", extra: []int{1}}
+	capture := &lockedCaptureWriter{}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	defer SetInternalLogger(oldLogger)
+
+	w, err := NewRotatingFileWriter(filepath.Join(t.TempDir(), "test.log"), 64, 1, BufferSize(1024))
+	requireFileWriter(t, err)
+	started := false
+	t.Cleanup(func() {
+		if !started {
+			started = true
+			go w.schedule()
+		}
+		w.Close()
+	})
+
+	// Stop the schedule before arming the timer, so the injected failure cannot
+	// race the Handler write. The queued update is consumed after the schedule
+	// is restarted below.
+	close(w.stopChan)
+	<-w.stoppedChan
+	w.stopChan = make(chan struct{})
+	w.stoppedChan = make(chan struct{})
+
+	w.lock.Lock()
+	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: sticky}, 8)
+	w.lock.Unlock()
+	if n, writeErr := w.Write([]byte("a")); n != 1 || writeErr != nil {
+		t.Fatalf("first Write returned (%d, %v), expected (1, nil)", n, writeErr)
+	}
+
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(w)
+	if !h.Handle(&Record{level: InfoLevel, message: "0123456789", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	if got := strings.Count(capture.String(), sticky.Error()); got != 1 {
+		t.Fatalf("Handler reported the buffered write error %d times, expected once: %q", got, capture.String())
+	}
+
+	started = true
+	go w.schedule()
+	time.Sleep(flushDuration * 3)
+	if got := strings.Count(capture.String(), sticky.Error()); got != 1 {
+		t.Fatalf("timer reported the buffered write error %d times, expected no duplicate: %q", got, capture.String())
+	}
+
+	closeErr := closeWithTimeout(t, w)
+	if closeErr == nil || closeErr.Error() != sticky.Error() {
+		t.Fatalf("Close returned %v, expected the sticky buffered write error %q", closeErr, sticky.Error())
+	}
+}
+
+// TestBufferedFileWriterHandlerWriteErrorTimerSilent checks that a synchronous
+// Handler report claims the sticky buffer error before the pending flush timer
+// can report it again.
+func TestBufferedFileWriterHandlerWriteErrorTimerSilent(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	sticky := uncomparableError{message: "buffered timer sticky failure", extra: []int{1}}
+	capture := &lockedCaptureWriter{}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	w, err := NewBufferedFileWriter(filepath.Join(t.TempDir(), "test.log"), BufferSize(1024))
+	requireFileWriter(t, err)
+	t.Cleanup(func() { w.Close() })
+	resume := stopFileWriterSchedule(t, w, w.schedule)
+
+	w.lock.Lock()
+	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: sticky}, 8)
+	w.lock.Unlock()
+	if n, writeErr := w.Write([]byte("a")); n != 1 || writeErr != nil {
+		t.Fatalf("first Write returned (%d, %v), expected (1, nil)", n, writeErr)
+	}
+
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(w)
+	if !h.Handle(&Record{level: InfoLevel, message: "0123456789", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	if got := strings.Count(capture.String(), sticky.Error()); got != 1 {
+		t.Fatalf("Handler reported the buffered write error %d times, expected once: %q", got, capture.String())
+	}
+
+	resume()
+	requireCountStableFor(t, capture.String, sticky.Error(), 1, flushDuration*3)
+	if closeErr := w.Close(); closeErr == nil || closeErr.Error() != sticky.Error() {
+		t.Fatalf("Close returned %v, expected the sticky buffered write error %q", closeErr, sticky.Error())
+	}
+}
+
+// TestTimedRotatingFileWriterHandlerWriteErrorFlushTimerSilent checks the
+// ordinary flush timer after a synchronous Handler report.
+func TestTimedRotatingFileWriterHandlerWriteErrorFlushTimerSilent(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	sticky := uncomparableError{message: "timed flush timer sticky failure", extra: []int{1}}
+	capture := &lockedCaptureWriter{}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	oldNextRotateDuration := nextRotateDuration
+	nextRotateDuration = func(RotateDuration) time.Duration { return time.Hour }
+	t.Cleanup(func() { nextRotateDuration = oldNextRotateDuration })
+
+	w, err := NewTimedRotatingFileWriter(filepath.Join(t.TempDir(), "test"), RotateByDate, 1)
+	requireFileWriter(t, err)
+	t.Cleanup(func() { w.Close() })
+	resume := stopFileWriterSchedule(t, &w.BufferedFileWriter, w.schedule)
+
+	w.lock.Lock()
+	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: sticky}, 8)
+	w.lock.Unlock()
+	if n, writeErr := w.Write([]byte("a")); n != 1 || writeErr != nil {
+		t.Fatalf("first Write returned (%d, %v), expected (1, nil)", n, writeErr)
+	}
+
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(w)
+	if !h.Handle(&Record{level: InfoLevel, message: "0123456789", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	if got := strings.Count(capture.String(), sticky.Error()); got != 1 {
+		t.Fatalf("Handler reported the timed buffered write error %d times, expected once: %q", got, capture.String())
+	}
+
+	resume()
+	requireCountStableFor(t, capture.String, sticky.Error(), 1, flushDuration*3)
+	if closeErr := w.Close(); closeErr == nil || closeErr.Error() != sticky.Error() {
+		t.Fatalf("Close returned %v, expected the sticky buffered write error %q", closeErr, sticky.Error())
+	}
+}
+
+// TestTimedRotatingFileWriterHandlerWriteErrorRotateTimerSilent checks the
+// periodic rotation timer after a synchronous Handler report.
+func TestTimedRotatingFileWriterHandlerWriteErrorRotateTimerSilent(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	sticky := uncomparableError{message: "timed rotate timer sticky failure", extra: []int{1}}
+	capture := &lockedCaptureWriter{}
+	oldLogger := internalLogger
+	SetInternalLogger(NewLoggerWithWriter(capture))
+	t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+	oldNextRotateDuration := nextRotateDuration
+	nextRotateDuration = func(RotateDuration) time.Duration { return flushDuration / 4 }
+	t.Cleanup(func() { nextRotateDuration = oldNextRotateDuration })
+
+	w, err := NewTimedRotatingFileWriter(filepath.Join(t.TempDir(), "test"), RotateByDate, 1)
+	requireFileWriter(t, err)
+	t.Cleanup(func() { w.Close() })
+	resume := stopFileWriterSchedule(t, &w.BufferedFileWriter, w.schedule)
+
+	w.lock.Lock()
+	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: sticky}, 8)
+	w.lock.Unlock()
+	if n, writeErr := w.Write([]byte("a")); n != 1 || writeErr != nil {
+		t.Fatalf("first Write returned (%d, %v), expected (1, nil)", n, writeErr)
+	}
+
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(w)
+	if !h.Handle(&Record{level: InfoLevel, message: "0123456789", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	if got := strings.Count(capture.String(), sticky.Error()); got != 1 {
+		t.Fatalf("Handler reported the timed buffered write error %d times, expected once: %q", got, capture.String())
+	}
+
+	resume()
+	requireCountStableFor(t, capture.String, sticky.Error(), 1, flushDuration*3)
+	if closeErr := w.Close(); closeErr == nil || closeErr.Error() != sticky.Error() {
+		t.Fatalf("Close returned %v, expected the sticky buffered write error %q", closeErr, sticky.Error())
+	}
+}
+
+// TestTimedRotatingFileWriterFlushAndRotateClaimStickyError checks that the
+// ordinary flush and periodic rotation paths do not both report one sticky
+// buffer error, whichever path runs first.
+func TestTimedRotatingFileWriterFlushAndRotateClaimStickyError(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	for _, tc := range []struct {
+		name        string
+		rotateFirst bool
+	}{
+		{name: "rotate first", rotateFirst: true},
+		{name: "flush first", rotateFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sticky := uncomparableError{message: "timed async sticky failure", extra: []int{1}}
+			capture := &lockedCaptureWriter{}
+			oldLogger := internalLogger
+			SetInternalLogger(NewLoggerWithWriter(capture))
+			t.Cleanup(func() { SetInternalLogger(oldLogger) })
+
+			w, err := NewTimedRotatingFileWriter(filepath.Join(t.TempDir(), "test"), RotateByDate, 1)
+			requireFileWriter(t, err)
+			t.Cleanup(func() { w.Close() })
+			resume := stopFileWriterSchedule(t, &w.BufferedFileWriter, w.schedule)
+
+			w.lock.Lock()
+			w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: sticky}, 8)
+			w.lock.Unlock()
+			if n, writeErr := w.Write([]byte("a")); n != 1 || writeErr != nil {
+				t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, writeErr)
+			}
+
+			timer := time.NewTimer(time.Hour)
+			defer timer.Stop()
+
+			requireSticky := func(path string, got error) {
+				t.Helper()
+				if got == nil || got.Error() != sticky.Error() {
+					t.Fatalf("%s returned %v, expected the sticky error %q", path, got, sticky.Error())
+				}
+				if _, ok := got.(uncomparableError); !ok {
+					t.Fatalf("%s returned %T, expected the original uncomparableError", path, got)
+				}
+			}
+
+			reportRotate := func() {
+				rotateErr, report := w.rotate(timer)
+				requireSticky("rotate", rotateErr)
+				if !report {
+					t.Fatal("rotate returned report = false for the first sticky error")
+				}
+				logError(rotateErr)
+			}
+			reportFlush := func() {
+				flushErr := w.flushOnTimer()
+				requireSticky("flushOnTimer", flushErr)
+				logError(flushErr)
+			}
+
+			if tc.rotateFirst {
+				reportRotate()
+				if flushErr := w.flushOnTimer(); flushErr != nil {
+					t.Fatalf("flushOnTimer returned %v after rotate claimed the sticky error, expected nil", flushErr)
+				}
+			} else {
+				reportFlush()
+				rotateErr, report := w.rotate(timer)
+				requireSticky("rotate", rotateErr)
+				if report {
+					t.Fatal("rotate returned report = true after flushOnTimer claimed the sticky error")
+				}
+			}
+
+			requireCount(t, capture.String(), sticky.Error(), 1)
+			resume()
+			if closeErr := w.Close(); closeErr == nil || closeErr.Error() != sticky.Error() {
+				t.Fatalf("Close returned %v, expected the sticky buffered write error %q", closeErr, sticky.Error())
+			}
+		})
+	}
+}
+
+// TestTimedRotatingFileWriterTimerReportsFileErrors checks that the sticky
+// buffer marker does not suppress unrelated file close or open errors from a
+// periodic rotation.
+func TestTimedRotatingFileWriterTimerReportsFileErrors(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, capture *lockedCaptureWriter)
+	}{
+		{
+			name: "close",
+			run: func(t *testing.T, capture *lockedCaptureWriter) {
+				pathPrefix := filepath.Join(t.TempDir(), "test")
+				oldNextRotateDuration := nextRotateDuration
+				nextRotateDuration = func(RotateDuration) time.Duration { return time.Hour }
+				t.Cleanup(func() { nextRotateDuration = oldNextRotateDuration })
+
+				w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByDate, 1)
+				requireFileWriter(t, err)
+				t.Cleanup(func() { w.Close() })
+				resume := stopFileWriterSchedule(t, &w.BufferedFileWriter, w.schedule)
+
+				w.lock.Lock()
+				f := w.file
+				if err := f.Close(); err != nil {
+					w.lock.Unlock()
+					t.Fatal(err)
+				}
+				closeErr := f.Close()
+				w.lock.Unlock()
+				if closeErr == nil {
+					t.Skip("the platform does not report an error when closing a closed file")
+				}
+
+				nextRotateDuration = func(RotateDuration) time.Duration { return time.Millisecond }
+				resume()
+				waitForCount(t, capture.String, closeErr.Error(), 1)
+
+				if err := w.Close(); err == nil || err.Error() != closeErr.Error() {
+					t.Fatalf("Close returned %v, expected the file close error %v", err, closeErr)
+				}
+			},
+		},
+		{
+			name: "open",
+			run: func(t *testing.T, capture *lockedCaptureWriter) {
+				pathPrefix := filepath.Join(t.TempDir(), "test")
+				oldNow := now
+				var clockMu sync.Mutex
+				tm := time.Date(2018, 11, 19, 16, 12, 34, 56, time.Local)
+				setNowFunc(func() time.Time {
+					clockMu.Lock()
+					defer clockMu.Unlock()
+					return tm
+				})
+				t.Cleanup(func() { setNowFunc(oldNow) })
+
+				oldNextRotateDuration := nextRotateDuration
+				nextRotateDuration = func(RotateDuration) time.Duration { return time.Hour }
+				t.Cleanup(func() { nextRotateDuration = oldNextRotateDuration })
+
+				w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByDate, 1)
+				requireFileWriter(t, err)
+				t.Cleanup(func() { w.Close() })
+				resume := stopFileWriterSchedule(t, &w.BufferedFileWriter, w.schedule)
+
+				blockedPath := pathPrefix + "-20181120.log"
+				if err := os.Mkdir(blockedPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+				clockMu.Lock()
+				tm = time.Date(2018, 11, 20, 16, 12, 34, 56, time.Local)
+				clockMu.Unlock()
+				_, openErr := openTimedRotatingFile(pathPrefix, RotateByDate)
+				if openErr == nil {
+					t.Fatal("openTimedRotatingFile succeeded with a directory at the target path")
+				}
+
+				nextRotateDuration = func(RotateDuration) time.Duration { return time.Millisecond }
+				resume()
+				waitForCount(t, capture.String, openErr.Error(), 1)
+
+				w.lock.Lock()
+				file, buffer := w.file, w.buffer
+				w.lock.Unlock()
+				if file != nil || buffer != nil {
+					t.Fatalf("rotation open failure left file %v and buffer %v, expected both nil", file, buffer)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &lockedCaptureWriter{}
+			oldLogger := internalLogger
+			SetInternalLogger(NewLoggerWithWriter(capture))
+			t.Cleanup(func() { SetInternalLogger(oldLogger) })
+			tc.run(t, capture)
+		})
+	}
+}
+
+// cappedRotatingForwarder forwards synchronously to its RotatingFileWriter and
+// stops after limit forwards, so a recursive-reporting regression stays
+// bounded instead of reporting forever. The schedule goroutine and Close may
+// call it, so its counter is atomic.
+type cappedRotatingForwarder struct {
+	*RotatingFileWriter
+	writes atomic.Int32
+	limit  int32
+}
+
+func (w *cappedRotatingForwarder) Write(p []byte) (int, error) {
+	if w.writes.Add(1) > w.limit {
+		return len(p), nil
+	}
+	return w.RotatingFileWriter.Write(p)
+}
+
+// recordingForwarder records the result of forwarding one Write.
+type recordingForwarder struct {
+	*RotatingFileWriter
+	writes int
+	n      int
+	err    error
+}
+
+func (w *recordingForwarder) Write(p []byte) (int, error) {
+	w.writes++
+	w.n, w.err = w.RotatingFileWriter.Write(p)
+	return w.n, w.err
+}
+
+// forwardingRotatingWriter adds a user-defined Write without any state, so it
+// can be shared by concurrent writers.
+type forwardingRotatingWriter struct {
+	*RotatingFileWriter
+}
+
+func (w *forwardingRotatingWriter) Write(p []byte) (int, error) {
+	return w.RotatingFileWriter.Write(p)
+}
+
+// lockedCaptureWriter is a captureWriter that is safe for concurrent writes.
+type lockedCaptureWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (w *lockedCaptureWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.Write(p)
+}
+
+func (w *lockedCaptureWriter) Close() error { return nil }
+
+func (w *lockedCaptureWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+// TestRotatingFileWriterWrapperReportsBackupErrorOnce covers a backup failure
+// when the internal logger reaches the same RotatingFileWriter through a
+// user-defined Write wrapper: the record still rotates, Write reports
+// (1, nil), and the schedule goroutine reports the backup error once. The
+// report's own rotation fails again; that error waits for Close instead of
+// starting another report.
+func TestRotatingFileWriterWrapperReportsBackupErrorOnce(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	backupErr := prepareFailingBackups(t, path)
+
+	w, err := NewRotatingFileWriter(path, 1, 3, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	forwarder := &cappedRotatingForwarder{RotatingFileWriter: w, limit: 3}
+	capture := &lockedCaptureWriter{}
+	internal := NewLoggerWithWriter(forwarder)
+	internal.handlers[0].AddWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	defer SetInternalLogger(oldLogger)
+
+	n, err := writeWithTimeout(t, w, []byte("x"))
+	if n != 1 || err != nil {
+		t.Fatalf("Write returned (%d, %v), expected (1, nil)", n, err)
+	}
+	waitForCount(t, capture.String, backupErr.Error(), 1)
+	time.Sleep(flushDuration * 3)
+	requireCount(t, capture.String(), backupErr.Error(), 1)
+	if got := forwarder.writes.Load(); got != 1 {
+		t.Fatalf("wrapper Write was called %d times, expected once", got)
+	}
+
+	if content, err := os.ReadFile(path); err != nil || len(content) != 0 {
+		t.Fatalf("main file content is %q, err %v, expected an empty reopened file", content, err)
+	}
+	if content, err := os.ReadFile(path + ".2"); err != nil || string(content) != "x" {
+		t.Errorf(".2 content is %q, err %v, expected the first record %q", content, err, "x")
+	}
+	if content, err := os.ReadFile(path + ".1"); err != nil || !strings.Contains(string(content), backupErr.Error()) {
+		t.Errorf(".1 content %q, err %v, expected the reported backup error", content, err)
+	}
+
+	if err := closeWithTimeout(t, w); err != nil {
+		t.Fatal(err)
+	}
+	requireCount(t, capture.String(), backupErr.Error(), 2)
+	if got := forwarder.writes.Load(); got != 2 {
+		t.Fatalf("wrapper Write was called %d times, expected twice", got)
+	}
+}
+
+// TestRotatingFileWriterWrapperHandlerReportsMainErrorOnce covers a main rename
+// failure when a normal Handler reaches the writer through a user-defined Write
+// wrapper: the writer returns the error without reporting it, the wrapper
+// returns its original value, and the Handler reports it once.
+func TestRotatingFileWriterWrapperHandlerReportsMainErrorOnce(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.Mkdir(path+".1", 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	capture := &captureWriter{}
+	internal := NewLoggerWithWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	defer SetInternalLogger(oldLogger)
+
+	w, err := NewRotatingFileWriter(path, 1, 1, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	forwarder := &recordingForwarder{RotatingFileWriter: w}
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(forwarder)
+	if !h.Handle(&Record{level: InfoLevel, message: "x", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+
+	var linkErr *os.LinkError
+	if !errors.As(forwarder.err, &linkErr) {
+		t.Fatalf("wrapper Write returned %v, expected an *os.LinkError", forwarder.err)
+	}
+	if got := strings.Count(capture.String(), linkErr.Error()); got != 1 {
+		t.Fatalf("internal logger recorded the main error %d times, expected once: %q", got, capture.String())
+	}
+	if forwarder.writes != 1 || forwarder.n != len("x\n") {
+		t.Fatalf("wrapper Write was called %d times and returned (%d, %v), expected one call returning (%d, %v)", forwarder.writes, forwarder.n, forwarder.err, len("x\n"), linkErr)
+	}
+	if linkErr.Old != path || linkErr.New != path+".1" {
+		t.Errorf("LinkError paths are (%q, %q), expected (%q, %q)", linkErr.Old, linkErr.New, path, path+".1")
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "x\n" {
+		t.Errorf("main file content is %q, expected %q", content, "x\n")
+	}
+
+	h.Close()
+}
+
+// errorReturningWriter returns a fixed error from Write so the Handler reports
+// it through logError.
+type errorReturningWriter struct {
+	err error
+}
+
+func (w *errorReturningWriter) Write(p []byte) (int, error) { return 0, w.err }
+func (w *errorReturningWriter) Close() error                { return nil }
+
+// TestRotatingFileWriterConcurrentWritesReportBackupErrors checks that the
+// backup errors of concurrent writes are each reported exactly once by the
+// schedule goroutine or Close. The 200 errors stay below
+// maxPendingBackupErrors, so none may be dropped.
+func TestRotatingFileWriterConcurrentWritesReportBackupErrors(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.WriteFile(path+".1", []byte("one"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".2", 0700); err != nil {
+		t.Fatal(err)
+	}
+	backupErr := os.Rename(path+".1", path+".2")
+	if backupErr == nil {
+		t.Skip("the platform allows renaming a file over a directory")
+	}
+
+	w, err := NewRotatingFileWriter(path, 1, 2, BufferSize(1024))
+	requireFileWriter(t, err)
+
+	capture := &lockedCaptureWriter{}
+	internal := NewLoggerWithWriter(capture)
+	oldLogger := internalLogger
+	SetInternalLogger(internal)
+	defer SetInternalLogger(oldLogger)
+
+	forwarder := &forwardingRotatingWriter{RotatingFileWriter: w}
+
+	const (
+		goroutines = 8
+		writes     = 25
+	)
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines*writes)
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < writes; j++ {
+				if n, err := forwarder.Write([]byte("x")); err != nil {
+					errs <- err
+				} else if n != 1 {
+					errs <- fmt.Errorf("Write wrote %d bytes, expected 1", n)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	if err := closeWithTimeout(t, w); err != nil {
+		t.Fatal(err)
+	}
+
+	// Every write rotates and every rotation fails to move .1 onto the .2
+	// directory, so every error must be reported.
+	expected := goroutines * writes
+	if got := strings.Count(capture.String(), backupErr.Error()); got != expected {
+		t.Fatalf("internal logger recorded the backup error %d times, expected %d: %q", got, expected, capture.String())
+	}
+}
+
+// recordingRotatingWriter overrides Write so a test can prove Handler calls
+// the wrapper's method instead of bypassing it with the embedded writer.
+type recordingRotatingWriter struct {
+	*RotatingFileWriter
+	writes int
+}
+
+func (w *recordingRotatingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.RotatingFileWriter.Write(p)
+}
+
+func TestHandlerUsesRotatingWrapperWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.log")
+	w, err := NewRotatingFileWriter(path, 1024, 2)
+	requireFileWriter(t, err)
+
+	wrapper := &recordingRotatingWriter{RotatingFileWriter: w}
+	h := NewHandler(InfoLevel, ParseFormat("%m"))
+	h.AddWriter(wrapper)
+	if !h.Handle(&Record{level: InfoLevel, message: "wrapped", tm: now()}) {
+		t.Fatal("handler ignored an info record")
+	}
+	if wrapper.writes != 1 {
+		t.Fatalf("wrapper Write was called %d times, expected once", wrapper.writes)
+	}
+
+	h.Close()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "wrapped\n" {
+		t.Errorf("file content is %q, expected %q", content, "wrapped\n")
+	}
 }
 
 func TestTimedRotatingFileWriterByDate(t *testing.T) {

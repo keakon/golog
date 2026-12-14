@@ -124,6 +124,10 @@ type BufferedFileWriter struct {
 	closeOnce   sync.Once
 	closeErr    error
 	updated     bool
+	// bufferErrClaimed is guarded by lock and applies to the current buffer
+	// generation. It prevents a sticky buffer error from being reported again
+	// after Write returned it or another asynchronous path reported it.
+	bufferErrClaimed bool
 }
 
 // initBufferedFileWriter populates the embedded BufferedFileWriter inside any of the
@@ -169,14 +173,7 @@ func (w *BufferedFileWriter) schedule() {
 			stopTimer(timer)
 			timer.Reset(flushDuration)
 		case <-timer.C:
-			var err error
-			w.lock.Lock()
-			if w.file != nil { // not closed
-				w.updated = false
-				err = w.buffer.Flush()
-			}
-			w.lock.Unlock()
-			if err != nil {
+			if err := w.flushOnTimer(); err != nil {
 				logError(err)
 			}
 		case <-w.stopChan:
@@ -187,6 +184,26 @@ func (w *BufferedFileWriter) schedule() {
 	}
 }
 
+// flushOnTimer flushes the buffer for a flush timer tick if a Write added data
+// since the last flush. It returns the flush error only when no Write or other
+// timer has claimed the sticky error of the current buffer generation, and
+// claims it; the schedule goroutine reports the returned error after the lock
+// is released.
+func (w *BufferedFileWriter) flushOnTimer() error {
+	w.lock.Lock()
+	defer w.lock.Unlock()
+	if w.file == nil || !w.updated { // closed, or nothing new to flush
+		return nil
+	}
+	w.updated = false
+	err := w.buffer.Flush()
+	if err == nil || w.bufferErrClaimed {
+		return nil
+	}
+	w.bufferErrClaimed = true
+	return err
+}
+
 // Write writes a byte slice to the buffer.
 func (w *BufferedFileWriter) Write(p []byte) (n int, err error) {
 	w.lock.Lock()
@@ -195,7 +212,11 @@ func (w *BufferedFileWriter) Write(p []byte) (n int, err error) {
 		return 0, os.ErrClosed
 	}
 	n, err = w.buffer.Write(p)
-	if !w.updated && n > 0 && w.buffer.Buffered() > 0 { // checks w.updated to prevent notifying w.updateChan twice
+	if err != nil {
+		w.updated = false
+		w.bufferErrClaimed = true
+		w.lock.Unlock()
+	} else if !w.updated && n > 0 && w.buffer.Buffered() > 0 { // checks w.updated to prevent notifying w.updateChan twice
 		w.updated = true
 		w.lock.Unlock()
 
@@ -220,34 +241,51 @@ func (w *BufferedFileWriter) Close() error {
 		<-w.stoppedChan // wait for schedule() to exit so it cannot race with the final flush
 
 		w.lock.Lock()
-		defer w.lock.Unlock()
 		if w.file == nil {
+			w.lock.Unlock()
 			return
 		}
 		err := w.buffer.Flush()
 		w.buffer = nil
-		if err == nil {
-			err = w.file.Close()
-		} else {
-			if e := w.file.Close(); e != nil {
-				logError(e)
-			}
-		}
+		closeErr := w.file.Close()
 		w.file = nil
+		w.lock.Unlock()
+
+		// Logging must happen after unlocking: the internal logger may write
+		// through this same writer. The flush error is the primary one and is
+		// returned for the caller to report; the file-close error is secondary
+		// and is reported here exactly once, because closeOnce keeps this path
+		// single-shot.
+		if err == nil {
+			err = closeErr
+		} else if closeErr != nil {
+			logError(closeErr)
+		}
 		w.closeErr = err
 	})
 	return w.closeErr
 }
+
+// maxPendingBackupErrors bounds the backup rename errors a RotatingFileWriter
+// keeps for its schedule goroutine to report. Reporting is best effort: errors
+// that arrive while this many are already pending are dropped.
+const maxPendingBackupErrors = 256
 
 // A RotatingFileWriter is a buffered file writer which will rotate before reaching its maxSize.
 // An exception is when a record is larger than maxSize, it won't be separated into 2 files.
 // It keeps at most backupCount backups.
 type RotatingFileWriter struct {
 	BufferedFileWriter
-	path        string
-	pos         uint64
-	maxSize     uint64
-	backupCount uint8
+	path    string
+	pos     uint64
+	maxSize uint64
+	// backupErrs holds backup rename errors waiting to be reported by
+	// schedule() or Close(); reportingBackupErrs is set while schedule() reports
+	// a batch. Both are guarded by lock.
+	backupErrs          []error
+	backupErrChan       chan struct{} // wakes schedule() to report backupErrs
+	reportingBackupErrs bool
+	backupCount         uint8
 }
 
 // NewRotatingFileWriter creates a new RotatingFileWriter.
@@ -274,41 +312,142 @@ func NewRotatingFileWriter(path string, maxSize uint64, backupCount uint8, optio
 	}
 
 	w := &RotatingFileWriter{
-		path:        path,
-		pos:         uint64(stat.Size()),
-		maxSize:     maxSize,
-		backupCount: backupCount,
+		path:          path,
+		pos:           uint64(stat.Size()),
+		maxSize:       maxSize,
+		backupCount:   backupCount,
+		backupErrChan: make(chan struct{}, 1),
 	}
 	initBufferedFileWriter(&w.BufferedFileWriter, f, options)
 	go w.schedule()
 	return w, nil
 }
 
+// schedule mirrors BufferedFileWriter.schedule and also reports the backup
+// rename errors queued by Write.
+func (w *RotatingFileWriter) schedule() {
+	timer := time.NewTimer(flushDuration)
+	stopTimer(timer)
+
+	for {
+		select {
+		case <-w.updateChan:
+			stopTimer(timer)
+			timer.Reset(flushDuration)
+		case <-timer.C:
+			if err := w.flushOnTimer(); err != nil {
+				logError(err)
+			}
+		case <-w.backupErrChan:
+			w.reportBackupErrs()
+		case <-w.stopChan:
+			stopTimer(timer)
+			close(w.stoppedChan)
+			return
+		}
+	}
+}
+
+// queueBackupErrs records backup rename errors for schedule() to report. It
+// must be called with w.lock held, so it must not report them itself: the
+// internal logger may write through this writer. Errors beyond
+// maxPendingBackupErrors are dropped.
+//
+// schedule() is not woken while it is reporting a batch. The internal logger
+// may write the report through this writer, and that write may rotate and
+// fail a backup move again; waking schedule() for it would let one rotation
+// feed reports forever. Errors queued during a report therefore wait for the
+// next Write that queues a backup error, or for Close. If every report rotates
+// again and the backup failure persists, each such wake-up reports the previous
+// batch plus the new error, so a batch can grow up to maxPendingBackupErrors.
+func (w *RotatingFileWriter) queueBackupErrs(errs []error) {
+	room := maxPendingBackupErrors - len(w.backupErrs)
+	if len(errs) > room {
+		errs = errs[:room]
+	}
+	w.backupErrs = append(w.backupErrs, errs...)
+	if !w.reportingBackupErrs {
+		select { // a pending wake-up already covers these errors
+		case w.backupErrChan <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// takeBackupErrs removes and returns the pending backup rename errors. It must
+// be called with w.lock held.
+func (w *RotatingFileWriter) takeBackupErrs() []error {
+	errs := w.backupErrs
+	w.backupErrs = nil
+	return errs
+}
+
+// reportBackupErrs reports one batch of pending backup rename errors after
+// releasing w.lock. It runs on the schedule goroutine.
+func (w *RotatingFileWriter) reportBackupErrs() {
+	w.lock.Lock()
+	errs := w.takeBackupErrs()
+	if len(errs) == 0 {
+		w.lock.Unlock()
+		return
+	}
+	w.reportingBackupErrs = true
+	w.lock.Unlock()
+
+	for _, err := range errs {
+		logError(err)
+	}
+
+	w.lock.Lock()
+	w.reportingBackupErrs = false
+	w.lock.Unlock()
+}
+
 // Write writes a byte slice to the buffer and rotates if reaching its maxSize.
+//
+// Write never reports an error through the internal logger. The main rotation
+// error is returned unchanged unless the buffered write already failed, and the
+// calling Handler reports it. Backup rename errors do not fail the write; they
+// are queued and reported asynchronously by the schedule goroutine, or by
+// Close, after the lock is released.
+//
+// An internal logger may write through this writer during ordinary write-through
+// reporting after the writer lock is released. Its Handler never reports the
+// errors its writes return, and after a main rotation error the writer cannot
+// rotate again: later writes return os.ErrClosed, or the latched error of the
+// failed buffer, without rotating. A schedule report callback must not
+// synchronously call this writer's Close, because Close waits for the schedule
+// goroutine itself. Backup errors come only from a rotation, at most
+// backupCount-1 per rotation, and at most maxPendingBackupErrors wait at a time;
+// schedule() reports one batch per wake-up and is not woken by the rotations its
+// own reports cause (see queueBackupErrs). Each wake-up therefore comes from a
+// Write that queued a backup error while no report was running, and Close
+// reports what is left after closing the file, when the internal logger's
+// writes can no longer rotate.
 func (w *RotatingFileWriter) Write(p []byte) (n int, err error) {
 	w.lock.Lock()
-	defer w.lock.Unlock()
-
 	if w.file == nil {
+		w.lock.Unlock()
 		return 0, os.ErrClosed
 	}
 
 	n, err = w.buffer.Write(p)
+	var rotateErr error
 	if n > 0 {
 		w.pos += uint64(n)
 
 		if w.pos >= w.maxSize {
-			e := w.rotate()
-			if e != nil {
-				logError(e)
-				if err == nil { // don't shadow Write() error
-					err = e
-				}
+			var backupErrs []error
+			backupErrs, rotateErr = w.rotate()
+			if len(backupErrs) > 0 {
+				w.queueBackupErrs(backupErrs)
 			}
-			return // w.rotate() also calls w.buffer.Flush(), no need to notify w.updateChan
-		}
-
-		if !w.updated && w.buffer.Buffered() > 0 {
+			if rotateErr != nil {
+				// A timer armed before this write must not flush and report a
+				// latched buffer error a second time.
+				w.updated = false
+			}
+		} else if err == nil && !w.updated && w.buffer.Buffered() > 0 {
 			w.updated = true
 
 			select { // ignores if blocked
@@ -317,19 +456,57 @@ func (w *RotatingFileWriter) Write(p []byte) (n int, err error) {
 			}
 		}
 	}
+	if err != nil {
+		// The synchronous buffered write error is returned to the caller; do
+		// not leave a pending timer flush to report the same latched error
+		// again.
+		w.updated = false
+		w.bufferErrClaimed = true
+	}
+	w.lock.Unlock()
 
+	if rotateErr != nil && err == nil { // don't shadow the Write() error
+		err = rotateErr
+	}
 	return
 }
 
+// Close flushes the buffer and closes the file like BufferedFileWriter.Close,
+// then reports the backup rename errors that schedule() has not reported. The
+// file is closed first, so an internal logger writing through this writer gets
+// os.ErrClosed instead of rotating again.
+//
+// A schedule report callback must not synchronously call Close on this writer:
+// Close waits for the schedule goroutine to exit, so the callback waits for
+// itself. If a custom writer calls runtime.Goexit while schedule is reporting,
+// the schedule goroutine may terminate after taking a batch, discarding the
+// batch's remaining errors; Close then waits forever for that goroutine.
+func (w *RotatingFileWriter) Close() error {
+	err := w.BufferedFileWriter.Close() // also waits for schedule() to exit
+
+	w.lock.Lock()
+	errs := w.takeBackupErrs()
+	w.lock.Unlock()
+	for _, e := range errs {
+		logError(e)
+	}
+	return err
+}
+
 // rotate rotates the log file. It should be called within a lock block.
-func (w *RotatingFileWriter) rotate() error {
+//
+// Backup rename errors are collected in move order and do not stop the
+// rotation; the main error that leaves the writer without a file is returned
+// separately, so the caller can queue the backups and return the main one.
+func (w *RotatingFileWriter) rotate() (backupErrs []error, err error) {
 	if w.file == nil { // was closed
-		return os.ErrClosed
+		return nil, os.ErrClosed
 	}
 
-	err := w.buffer.Flush()
+	err = w.buffer.Flush()
 	if err != nil {
-		return err
+		w.bufferErrClaimed = true
+		return nil, err
 	}
 
 	err = w.file.Close()
@@ -337,15 +514,14 @@ func (w *RotatingFileWriter) rotate() error {
 	if err != nil {
 		w.file = nil
 		w.buffer = nil
-		return err
+		return nil, err
 	}
 
 	for i := w.backupCount; i > 1; i-- {
 		oldPath := fmt.Sprintf("%s.%d", w.path, i-1)
 		newPath := fmt.Sprintf("%s.%d", w.path, i)
-		e := os.Rename(oldPath, newPath)
-		if e != nil && !os.IsNotExist(e) {
-			logError(e)
+		if e := os.Rename(oldPath, newPath); e != nil && !os.IsNotExist(e) {
+			backupErrs = append(backupErrs, e)
 		}
 	}
 
@@ -353,19 +529,20 @@ func (w *RotatingFileWriter) rotate() error {
 	if err != nil {
 		w.file = nil
 		w.buffer = nil
-		return err
+		return backupErrs, err
 	}
 
 	f, err := openLogFile(w.path)
 	if err != nil {
 		w.file = nil
 		w.buffer = nil
-		return err
+		return backupErrs, err
 	}
 
 	w.file = f
 	w.buffer.Reset(f)
-	return nil
+	w.bufferErrClaimed = false
+	return backupErrs, nil
 }
 
 // A TimedRotatingFileWriter is a buffered file writer which will rotate by time.
@@ -414,18 +591,11 @@ func (w *TimedRotatingFileWriter) schedule() {
 			stopTimer(flushTimer)
 			flushTimer.Reset(flushDuration)
 		case <-flushTimer.C:
-			var err error
-			w.lock.Lock()
-			if w.file != nil { // not closed
-				w.updated = false
-				err = w.buffer.Flush()
-			}
-			w.lock.Unlock()
-			if err != nil {
+			if err := w.flushOnTimer(); err != nil {
 				logError(err)
 			}
 		case <-rotateTimer.C:
-			if err := w.rotate(rotateTimer); err != nil {
+			if err, report := w.rotate(rotateTimer); report {
 				logError(err)
 			}
 		case <-w.stopChan:
@@ -438,23 +608,25 @@ func (w *TimedRotatingFileWriter) schedule() {
 }
 
 // rotate rotates the log file.
-func (w *TimedRotatingFileWriter) rotate(timer *time.Timer) error {
+func (w *TimedRotatingFileWriter) rotate(timer *time.Timer) (error, bool) {
 	w.lock.Lock()
 	if w.file == nil { // was closed
 		w.lock.Unlock()
-		return nil // usually happens when program exits, should be ignored
+		return nil, false // usually happens when program exits, should be ignored
 	}
 
 	err := w.buffer.Flush()
 	if err != nil {
+		report := !w.bufferErrClaimed
+		w.bufferErrClaimed = true
 		w.lock.Unlock()
-		return err
+		return err, report
 	}
 
 	err = w.file.Close()
 	if err != nil {
 		w.lock.Unlock()
-		return err
+		return err, true
 	}
 
 	f, err := openTimedRotatingFile(w.pathPrefix, w.rotateDuration)
@@ -462,18 +634,19 @@ func (w *TimedRotatingFileWriter) rotate(timer *time.Timer) error {
 		w.buffer = nil
 		w.file = nil
 		w.lock.Unlock()
-		return err
+		return err, true
 	}
 
 	w.file = f
 	w.buffer.Reset(f)
+	w.bufferErrClaimed = false
 
 	duration := nextRotateDuration(w.rotateDuration)
 	timer.Reset(duration)
 	w.lock.Unlock()
 
 	go w.purge()
-	return nil
+	return nil, false
 }
 
 // purge removes the outdated backups.

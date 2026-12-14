@@ -4,6 +4,7 @@ import (
 	"io"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,14 +37,33 @@ var (
 	}
 )
 
+// maxLogErrorsInFlight bounds the logError calls running at once. Handler.Handle
+// skips logError for the internalLogger's own handlers, but an internal writer
+// that forwards records to a normal golog logger whose writer fails would
+// otherwise recurse until the stack overflows: each nested call stays in
+// flight, so the bound stops the recursion after that many levels. The bound
+// is shared by all goroutines without tracking their identity, so a burst of
+// more concurrent reports than this drops the excess; reporting is best effort.
+const maxLogErrorsInFlight = 64
+
+var logErrorsInFlight atomic.Int32
+
 // logError reports an internal error through the configured internalLogger, if any.
-// Errors raised inside the internalLogger itself are silently dropped to prevent
-// recursive logging loops.
+// Callers must not hold a writer lock: the internal logger may write through
+// that same writer. Write errors of the internalLogger's own handlers never
+// reach logError, because Handler.Handle skips it for internal handlers, and
+// maxLogErrorsInFlight bounds recursion through other loggers.
 func logError(err error) {
-	if internalLogger != nil {
-		file, line := Caller(1)
-		internalLogger.Log(ErrorLevel, file, line, err.Error())
+	if internalLogger == nil {
+		return
 	}
+	if logErrorsInFlight.Add(1) > maxLogErrorsInFlight {
+		logErrorsInFlight.Add(-1)
+		return
+	}
+	defer logErrorsInFlight.Add(-1)
+	file, line := Caller(1)
+	internalLogger.Log(ErrorLevel, file, line, err.Error())
 }
 
 // A Record is an item which contains required context for the logger.
