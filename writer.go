@@ -579,6 +579,15 @@ var nextRotateDuration = func(rotateDuration RotateDuration) time.Duration {
 	return nextTime.Sub(now)
 }
 
+// A ConcurrentFileWriter spreads writes over one buffer per P and flushes the
+// buffers to the file every 0.1 second.
+//
+// The bytes waiting in the shard buffers are limited to the configured buffer
+// size in total. A Write that would exceed that budget drains the shards itself
+// instead of dropping records, so an overloaded writer is slowed down to the
+// disk speed and blocks its caller for the duration of the drain. A record
+// larger than the whole budget is written straight to the file after the
+// pending shards have been drained.
 type ConcurrentFileWriter struct {
 	bufferedFileWriter
 	cpuCount        int
@@ -589,7 +598,50 @@ type ConcurrentFileWriter struct {
 	stoppedChan     chan struct{}
 	closeOnce       sync.Once
 	closeErr        error
-	closed          atomic.Bool
+
+	// queueMu guards queuedBytes and the queue progress notification, and makes
+	// an admission atomic with closing, so Close can never miss an admitted
+	// Write. It is a leaf lock: it is never held while taking a shard lock or
+	// the drain right.
+	queueMu     sync.Mutex
+	queuedBytes int   // bytes accepted into the shard buffers but not drained yet
+	queueLimit  int   // upper bound of queuedBytes, from the configured buffer size
+	drainErr    error // first aggregate shard->buffer or buffer->file error; guarded by queueMu
+
+	// closing is set by Close under queueMu and never cleared, so a finishing
+	// Write can test it atomically without taking the lock.
+	closing atomic.Bool
+	// admitted counts the Write calls that passed admission and have not
+	// returned yet. Close waits for it to drop to zero before the final drain,
+	// so no record can be appended to a shard buffer after that drain.
+	admitted atomic.Int64
+	// closeDone is signalled by the last admitted Write while closing, to wake
+	// Close.
+	closeDone chan struct{}
+
+	// drainReady carries the single drain right. Receiving takes it and
+	// sending returns it; drains, direct writes and the final close all share
+	// it, so only one of them touches the aggregate buffer or the file at a
+	// time.
+	drainReady chan struct{}
+	// closeChan is closed by Close under queueMu. Only a write that is waiting
+	// for the drain right without being admitted selects on it, so Close can
+	// wake that write without waiting for the current holder's slow I/O.
+	closeChan chan struct{}
+	// drainWaitHook is nil in production. Tests set it to observe that a
+	// write has reached the real wait for the drain right.
+	drainWaitHook func()
+
+	// queueWaiters counts writes that may be waiting for queue progress. A
+	// publisher checks it atomically, so the normal write path does not take
+	// queueMu when nobody waits.
+	queueWaiters atomic.Int32
+	// queueVersion counts queue progress that a waiter could otherwise miss:
+	// bytes published to a shard, released queue budget, the first drain error
+	// and Close. queueCond broadcasts the same progress to all waiters.
+	// queueVersion and queueCond are guarded by queueMu.
+	queueVersion uint64
+	queueCond    *sync.Cond
 }
 
 // NewConcurrentFileWriter creates a new ConcurrentFileWriter.
@@ -616,16 +668,38 @@ func NewConcurrentFileWriter(path string, options ...BufferedFileWriterOption) (
 		buffers:     make([]*bytes.Buffer, cpuCount),
 		stopChan:    make(chan struct{}),
 		stoppedChan: make(chan struct{}),
+		closeDone:   make(chan struct{}, 1),
+		drainReady:  make(chan struct{}, 1),
+		closeChan:   make(chan struct{}),
 	}
+	w.drainReady <- struct{}{}
+	w.queueCond = sync.NewCond(&w.queueMu)
 
 	for _, option := range options {
 		option(&w.bufferedFileWriter)
 	}
 
+	// queueLimit is the queue budget in bytes and must be a non-negative int.
+	// BufferSize accepts the full uint32 range, which overflows int on 32-bit
+	// platforms; reject it before the conversion instead of getting a negative
+	// limit that disables backpressure.
+	maxInt := uint64(^uint(0) >> 1)
+	if uint64(w.bufferSize) > maxInt {
+		if err := f.Close(); err != nil {
+			logError(err)
+		}
+		return nil, fmt.Errorf("golog: buffer size %d cannot be represented as int on this platform", w.bufferSize)
+	}
+
+	// The queue budget is the configured buffer size in total, whatever the
+	// number of shards.
+	w.queueLimit = int(w.bufferSize)
+
 	// Split the buffer budget across shards so the total preallocated memory
 	// stays ~bufferSize no matter how many cores the machine has, instead of one
 	// full bufferSize buffer per shard. The aggregate w.buffer below keeps the
-	// full bufferSize.
+	// full bufferSize. A shard buffer is only a starting capacity: the queue
+	// budget above is what bounds the bytes waiting in the shards.
 	w.shardBufferSize = w.bufferSize / uint32(cpuCount)
 	if w.shardBufferSize < minShardBufferSize {
 		w.shardBufferSize = minShardBufferSize
@@ -639,39 +713,301 @@ func NewConcurrentFileWriter(path string, options ...BufferedFileWriterOption) (
 
 func (w *ConcurrentFileWriter) schedule() {
 	timer := time.NewTimer(flushDuration)
+	defer func() {
+		stopTimer(timer)
+		close(w.stoppedChan)
+	}()
+
 	for {
 		select {
 		case <-timer.C:
-			for shard := 0; shard < w.cpuCount; shard++ {
-				w.locks[shard].Lock()
-				buffer := w.buffers[shard]
-				if buffer != nil && buffer.Len() > 0 {
-					w.buffer.Write(buffer.Bytes())
-					buffer.Reset()
-				}
-				w.locks[shard].Unlock()
+			if !w.scheduledDrain() {
+				return
 			}
-
-			if w.buffer.Buffered() > 0 {
-				err := w.buffer.Flush()
-				if err != nil {
-					logError(err)
-				}
-			}
-
 			timer.Reset(flushDuration)
 		case <-w.stopChan:
-			stopTimer(timer)
-			close(w.stoppedChan)
 			return
 		}
 	}
 }
 
+// scheduledDrain performs one timer-driven drain. It reports the first
+// aggregate error once, after releasing the drain right, and returns false so
+// the timer loop stops: a failed aggregate bufio.Writer keeps returning its
+// first error, so later ticks have nothing new to report.
+//
+// The latched error is checked only while holding the drain right, so a tick
+// that follows a synchronous write failure sees that error and stays silent
+// instead of reporting it a second time.
+func (w *ConcurrentFileWriter) scheduledDrain() bool {
+	w.acquireDrain()
+
+	w.queueMu.Lock()
+	failed := w.drainErr != nil
+	w.queueMu.Unlock()
+	if failed {
+		w.releaseDrain()
+		return false
+	}
+
+	_, err := w.drainLocked()
+	w.releaseDrain()
+	if err != nil {
+		logError(err)
+		return false
+	}
+	return true
+}
+
+// acquireDrain takes the drain right, blocking until it is free.
+func (w *ConcurrentFileWriter) acquireDrain() {
+	<-w.drainReady
+}
+
+// releaseDrain returns the drain right. Every acquired right must be returned.
+func (w *ConcurrentFileWriter) releaseDrain() {
+	w.drainReady <- struct{}{}
+}
+
+// notifyQueueProgressLocked wakes every writer waiting for queue progress.
+// It is called with queueMu held. When no writer is waiting there is nothing
+// to wake, and a later waiter will see the new room or error after taking
+// queueMu itself, so it can skip the shared version write and broadcast.
+func (w *ConcurrentFileWriter) notifyQueueProgressLocked() {
+	if w.queueWaiters.Load() == 0 {
+		return
+	}
+	w.queueVersion++
+	w.queueCond.Broadcast()
+}
+
+// signalQueueProgress wakes every write waiting for queue room. It is called
+// after an admitted write publishes bytes to its shard. The atomic check keeps
+// this off queueMu in the common case where nobody is waiting.
+func (w *ConcurrentFileWriter) signalQueueProgress() {
+	if w.queueWaiters.Load() == 0 {
+		return
+	}
+	w.queueMu.Lock()
+	w.notifyQueueProgressLocked()
+	w.queueMu.Unlock()
+}
+
+// drainLocked drains the shards and flushes the aggregate buffer. The caller
+// must hold the drain right before calling it. It reports whether it moved any
+// bytes out of the shards, so a caller can let admission re-check the freed
+// budget without taking queueMu again.
+//
+// Bytes that the aggregate buffer does not accept stay in their shard buffer,
+// so a failed write never discards records that were already accepted; a shard
+// buffer is only released once its bytes were handed to w.buffer. A buffer that
+// grew past its nominal capacity is dropped instead of reset, so a burst is not
+// pinned for the lifetime of the writer.
+func (w *ConcurrentFileWriter) drainLocked() (moved bool, firstErr error) {
+	for shard := 0; shard < w.cpuCount; shard++ {
+		n, err := w.drainShard(shard)
+		if err != nil && firstErr == nil {
+			firstErr = err
+			// Publish before returning the queue budget so a concurrent
+			// admission cannot succeed after the aggregate buffer failed.
+			w.latchDrainErr(err)
+		}
+		if n > 0 {
+			moved = true
+			w.releaseQueued(n)
+		}
+	}
+
+	if w.buffer.Buffered() > 0 {
+		if err := w.buffer.Flush(); err != nil && firstErr == nil {
+			firstErr = err
+			w.latchDrainErr(err)
+		}
+	}
+	return moved, firstErr
+}
+
+// drainShard moves one shard buffer into the aggregate buffer and returns how
+// many bytes were accepted.
+func (w *ConcurrentFileWriter) drainShard(shard int) (int, error) {
+	w.locks[shard].Lock()
+	defer w.locks[shard].Unlock()
+
+	buffer := w.buffers[shard]
+	if buffer == nil || buffer.Len() == 0 {
+		return 0, nil
+	}
+
+	grown := buffer.Cap() > int(w.shardBufferSize)
+	n, err := w.buffer.Write(buffer.Bytes())
+	if n > 0 {
+		buffer.Next(n) // keep the bytes the aggregate buffer did not accept
+	}
+	if buffer.Len() == 0 {
+		if grown {
+			w.buffers[shard] = nil
+		} else {
+			buffer.Reset()
+		}
+	}
+	return n, err
+}
+
+// latchDrainErr records the first aggregate drain error. bufio.Writer keeps
+// returning its first error, so once this is set no queued byte can be
+// persisted and admission must stop. The caller must not hold queueMu.
+func (w *ConcurrentFileWriter) latchDrainErr(err error) {
+	if err == nil {
+		return
+	}
+	w.queueMu.Lock()
+	if w.drainErr == nil {
+		w.drainErr = err
+		w.notifyQueueProgressLocked()
+	}
+	w.queueMu.Unlock()
+}
+
+// admit reserves room for an n-byte record in the shard queue and marks the
+// write as admitted, so Close waits for it before the final drain.
+//
+// The queue budget is bounded by the configured buffer size. When it is
+// exhausted, admit drains the shards itself instead of waiting for the flush
+// timer: the call blocks for the duration of the drain, and nothing that was
+// already accepted is dropped. It returns os.ErrClosed once Close has started,
+// or the drain error if the queued bytes cannot be written at all.
+func (w *ConcurrentFileWriter) admit(n int) error {
+	for {
+		w.queueMu.Lock()
+		if w.closing.Load() {
+			w.queueMu.Unlock()
+			return os.ErrClosed
+		}
+		if w.drainErr != nil {
+			err := w.drainErr
+			w.queueMu.Unlock()
+			return err
+		}
+		if w.hasQueueRoom(n) {
+			w.queuedBytes += n
+			w.admitted.Add(1)
+			w.queueMu.Unlock()
+			return nil
+		}
+		w.queueMu.Unlock()
+
+		if !w.awaitDrain(n) {
+			return os.ErrClosed
+		}
+	}
+}
+
+// awaitDrain waits for room in the queue for an n-byte record. The caller is
+// not admitted yet, so Close can wake it through closeChan instead of making it
+// wait for the current drain right holder's I/O. It scans at most once, returns
+// the drain right, and sleeps only when the version, closing state, first error
+// and available room all stayed unchanged. It reports false when the writer is
+// closing; a drain error is latched and reported by the admission loop, which
+// re-checks closing first.
+func (w *ConcurrentFileWriter) awaitDrain(n int) bool {
+	if hook := w.drainWaitHook; hook != nil {
+		hook()
+	}
+
+	select {
+	case <-w.drainReady:
+	case <-w.closeChan:
+		return false
+	}
+
+	w.queueMu.Lock()
+	if w.closing.Load() {
+		w.queueMu.Unlock()
+		w.releaseDrain()
+		return false
+	}
+	if w.drainErr != nil || w.hasQueueRoom(n) {
+		w.queueMu.Unlock()
+		w.releaseDrain()
+		return true
+	}
+
+	// Register and snapshot the version in the same critical section: a shard
+	// publication or a released budget during the scan then changes the version
+	// instead of being lost.
+	w.queueWaiters.Add(1)
+	defer w.queueWaiters.Add(-1)
+	version := w.queueVersion
+	w.queueMu.Unlock()
+
+	moved, _ := w.drainLocked()
+	w.releaseDrain()
+	if moved {
+		// releaseQueued already notified other sleepers under queueMu. Let the
+		// admission loop re-check closing, the latched error and room instead
+		// of taking queueMu again here.
+		return true
+	}
+
+	w.queueMu.Lock()
+	for w.queueVersion == version && !w.closing.Load() && w.drainErr == nil && !w.hasQueueRoom(n) {
+		w.queueCond.Wait()
+	}
+	closing := w.closing.Load()
+	w.queueMu.Unlock()
+	return !closing
+}
+
+// admitDirect marks a write that bypasses the queue as in flight, so Close
+// waits for it before draining and closing the file.
+func (w *ConcurrentFileWriter) admitDirect() error {
+	w.queueMu.Lock()
+	defer w.queueMu.Unlock()
+
+	if w.closing.Load() {
+		return os.ErrClosed
+	}
+	if w.drainErr != nil {
+		return w.drainErr
+	}
+	w.admitted.Add(1)
+	return nil
+}
+
+// finishAdmitted marks an admitted write as complete and wakes Close when it
+// was waiting for the last one.
+func (w *ConcurrentFileWriter) finishAdmitted() {
+	if w.admitted.Add(-1) == 0 && w.closing.Load() {
+		select {
+		case w.closeDone <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// releaseQueued returns drained bytes to the queue budget and wakes writers
+// waiting for that progress.
+func (w *ConcurrentFileWriter) releaseQueued(n int) {
+	w.queueMu.Lock()
+	w.queuedBytes -= n
+	w.notifyQueueProgressLocked()
+	w.queueMu.Unlock()
+}
+
+// hasQueueRoom reports whether n more bytes fit in the queue budget. The
+// subtraction cannot overflow because the caller holds queueMu and keeps
+// queuedBytes within [0, queueLimit].
+func (w *ConcurrentFileWriter) hasQueueRoom(n int) bool {
+	return n <= w.queueLimit-w.queuedBytes
+}
+
 // Write writes a byte slice to the buffer.
 func (w *ConcurrentFileWriter) Write(p []byte) (n int, err error) {
-	if w.closed.Load() {
-		return 0, os.ErrClosed
+	if len(p) > w.queueLimit {
+		return w.writeDirect(p)
+	}
+	if err := w.admit(len(p)); err != nil {
+		return 0, err
 	}
 
 	proc := runtime_procPin()
@@ -679,51 +1015,104 @@ func (w *ConcurrentFileWriter) Write(p []byte) (n int, err error) {
 	shard := proc % w.cpuCount
 
 	w.locks[shard].Lock()
-	defer w.locks[shard].Unlock()
-
-	if w.closed.Load() {
-		return 0, os.ErrClosed
-	}
 	buffer := w.buffers[shard]
 	if buffer == nil {
 		buffer = bytes.NewBuffer(make([]byte, 0, w.shardBufferSize))
 		w.buffers[shard] = buffer
 	}
-	return buffer.Write(p)
+	buffer.Write(p) // admitted bytes always fit in the queue budget
+	w.locks[shard].Unlock()
+
+	if len(p) > 0 {
+		w.signalQueueProgress()
+	}
+
+	w.finishAdmitted()
+	return len(p), nil
 }
 
-// Close flushes the buffer, then closes the file writer.
+// writeDirect writes a record larger than the whole queue budget: it drains the
+// pending shards first, then writes the record to the file synchronously, so a
+// successful return means the file accepted all of it.
+func (w *ConcurrentFileWriter) writeDirect(p []byte) (n int, err error) {
+	if err := w.admitDirect(); err != nil {
+		return 0, err
+	}
+
+	// Close cannot release the buffer while this write is admitted: it waits
+	// for admitted to drop to zero before the final drain.
+	w.acquireDrain()
+	_, err = w.drainLocked()
+	if err == nil {
+		// A concurrent drain may have published an error after admitDirect
+		// checked it; do not report success for a direct write that follows a
+		// failed queue drain.
+		w.queueMu.Lock()
+		err = w.drainErr
+		w.queueMu.Unlock()
+	}
+	if err == nil {
+		n, err = w.file.Write(p)
+	}
+	w.releaseDrain()
+
+	w.finishAdmitted()
+	// The error goes back to the caller, which reports it once through
+	// logError. Logging it here would bypass the isInternal guard in
+	// Handler.Handle and recurse when the internal logger itself writes a large
+	// record through this writer.
+	return n, err
+}
+
+// Close stops the schedule goroutine, drains the queue, flushes the buffer and
+// closes the file. It's safe to call this method more than once; every call
+// returns the result of the first one.
+//
+// Close linearises against Write: once it starts, writers blocked on a full
+// queue are woken and return os.ErrClosed, no new write is admitted, and every
+// Write that returned success has its bytes drained into the file before the
+// file is closed.
 func (w *ConcurrentFileWriter) Close() error {
 	w.closeOnce.Do(func() {
-		w.closed.Store(true)
+		w.queueMu.Lock()
+		w.closing.Store(true)
+		close(w.closeChan)
+		if w.queueWaiters.Load() > 0 {
+			w.queueVersion++
+		}
+		w.queueCond.Broadcast()
+		w.queueMu.Unlock()
+
+		for w.admitted.Load() > 0 {
+			<-w.closeDone // woken by the last admitted Write
+		}
+
 		close(w.stopChan) // stops schedule()
 		<-w.stoppedChan   // waits for schedule() to finish, so the rest code can run without its flush loop
 
-		for shard := 0; shard < w.cpuCount; shard++ {
-			w.locks[shard].Lock()
-			buffer := w.buffers[shard]
-			if buffer != nil && buffer.Len() > 0 {
-				w.buffer.Write(buffer.Bytes())
-				buffer.Reset()
-			}
-			w.buffers[shard] = nil
-			w.locks[shard].Unlock()
-		}
+		w.acquireDrain()
+		defer w.releaseDrain()
 
-		if w.buffer.Buffered() > 0 {
-			w.closeErr = w.buffer.Flush()
+		// Return the first aggregate error to the caller; Handler.Close logs the
+		// returned error, so logging it here would duplicate the report. Only a
+		// secondary file-close error is logged, as BufferedFileWriter.Close does.
+		_, err := w.drainLocked()
+		w.queueMu.Lock()
+		if w.drainErr != nil {
+			err = w.drainErr
 		}
-		if w.closeErr == nil {
-			w.closeErr = w.file.Close()
-		} else {
-			e := w.file.Close()
-			if e != nil {
-				logError(e)
+		w.queueMu.Unlock()
+		w.buffers = nil
+		w.buffer = nil
+		if closeErr := w.file.Close(); closeErr != nil {
+			if err == nil {
+				err = closeErr
+			} else {
+				logError(closeErr)
 			}
 		}
 		w.file = nil
-		w.buffer = nil
-		w.buffers = nil
+		w.closeErr = err
 	})
 	return w.closeErr
 }

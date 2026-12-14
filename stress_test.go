@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,13 +19,7 @@ func TestConcurrentFileWriterRace(t *testing.T) {
 	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
 	requireFileWriter(t, err)
 
-	var expectedSize int64
-	for i := 0; i < goroutines; i++ {
-		for j := 0; j < writesPerGoroutine; j++ {
-			expectedSize += int64(len(fmt.Sprintf("goroutine-%d-write-%d\n", i, j)))
-		}
-	}
-
+	successes := make([][]int, goroutines)
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
 
@@ -37,6 +32,7 @@ func TestConcurrentFileWriterRace(t *testing.T) {
 					t.Errorf("Write failed: %v", err)
 					return
 				}
+				successes[id] = append(successes[id], j)
 			}
 		}(i)
 	}
@@ -47,20 +43,27 @@ func TestConcurrentFileWriterRace(t *testing.T) {
 		t.Error(err)
 	}
 
-	f, err := os.Open(path)
+	var expected []string
+	var expectedSize int
+	for id, sequence := range successes {
+		for _, j := range sequence {
+			line := fmt.Sprintf("goroutine-%d-write-%d\n", id, j)
+			expected = append(expected, strings.TrimSuffix(line, "\n"))
+			expectedSize += len(line)
+		}
+	}
+	if expectedSize == 0 {
+		t.Fatal("no write was acknowledged")
+	}
+
+	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
-
-	stat, err := f.Stat()
-	if err != nil {
-		t.Fatal(err)
+	if len(content) != expectedSize {
+		t.Errorf("file size %d, expected %d", len(content), expectedSize)
 	}
-
-	if stat.Size() != expectedSize {
-		t.Errorf("file size %d, expected %d", stat.Size(), expectedSize)
-	}
+	requireLinesExactlyOnce(t, string(content), expected)
 }
 
 func TestConcurrentFileWriterCloseRace(t *testing.T) {

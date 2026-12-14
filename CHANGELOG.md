@@ -29,6 +29,18 @@ All notable changes to this project will be documented in this file.
   before the retry, so a relative path under a UNC working directory is retried
   as `\\?\UNC\server\share\...`.
 
+- `ConcurrentFileWriter` no longer logs a permanent aggregate flush error on
+  every flush tick. The timer reports the first one once and stops scheduling;
+  a tick that follows a synchronous write failure stays silent, because that
+  error was already returned to its caller. Later `Write` and `Close` calls keep
+  returning the original error.
+
+- `ConcurrentFileWriter` no longer rescans empty shard buffers in a tight loop
+  when the queue is full but the admitted writer has not published its bytes
+  yet. A blocked `Write` now returns the drain right and sleeps until a shard
+  publication, released queue budget, the first drain error or `Close` wakes it;
+  one publication resumes every waiter, without polling or a timer.
+
 ### Changed
 
 - The logging methods now decide per level whether the source location is
@@ -80,6 +92,16 @@ All notable changes to this project will be documented in this file.
   `NewStderrWriter` for the standard streams. Every other GOOS (for example
   plan9, js/wasm and wasip1) uses the fail-closed implementation and returns
   `ErrUnsupportedPlatform` after their pre-open argument checks pass.
+- `ConcurrentFileWriter` now bounds the bytes queued in its shard buffers by the
+  configured buffer size. When a write would exceed that budget, `Write` drains
+  the pending records synchronously and blocks instead of dropping them; a record
+  larger than the whole budget is written directly after the drain.
+- `ConcurrentFileWriter.Close` now stops new admissions, waits for writes that
+  were already admitted, drains the shard buffers, flushes, and only then closes
+  the file. A `Write` that is blocked on a full queue and not yet admitted
+  returns `os.ErrClosed` once `Close` starts, while admitted writes and any I/O
+  already in progress still complete. Concurrent or repeated calls are serialised
+  and return the first result.
 
 ### Added
 

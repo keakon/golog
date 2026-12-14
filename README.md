@@ -170,6 +170,10 @@ This also rejects device aliases that are symbolic links, such as `/dev/stdout` 
 
 Every other GOOS target except Windows (for example plan9, js/wasm and wasip1) uses a fail-closed implementation: rather than open a path whose final component is not checked atomically, the file writer constructors return `ErrUnsupportedPlatform`. Their argument checks that run before the file open still come first, so an invalid `maxSize`, `backupCount` or `rotateDuration` is reported instead of `ErrUnsupportedPlatform`.
 
+### Backpressure
+
+A `ConcurrentFileWriter` keeps at most one configured buffer size of records waiting in its shard buffers. When that budget is exhausted, `Write` drains the pending records itself and blocks for the duration of that drain instead of dropping them, so logging slows down to the disk speed. A single record larger than the whole budget is written straight to the file after the pending records have been drained. `Close` wakes a `Write` that is waiting for queue budget before admission, and that call returns `os.ErrClosed`. Admitted writes and I/O already in progress still complete before `Close` returns.
+
 ## Benchmarks
 
 ### Platform
