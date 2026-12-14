@@ -66,6 +66,11 @@ Supported format directives:
 	%D: date string (YYYY-mm-DD)
 	%s: source code string (filename:line)
 	%S: full source code string (/path/filename.go:line)
+	%m: formatted message
+
+Format directives in the format string are interpreted; only literal template
+bytes are written verbatim. Message and source output bytes are not escaped or
+validated and may contain newlines, control characters, or invalid UTF-8.
 */
 func (f *Formatter) Format(r *Record, buf *bytes.Buffer) {
 	switch f.fastPath {
