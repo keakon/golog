@@ -113,7 +113,7 @@ func main() {
 }
 ```
 
-The fast timer is about 30% faster than calling `time.Now()` for each logging record. It is race-safe, with these timing characteristics:
+In this sample, `DiscardLogger` measured 234.45 ns/op with the fast timer and `DiscardLoggerWithoutTimer` measured 314.45 ns/op, a 25% difference. These sequential benchmark results were collected on a shared host under uncontrolled load, so the difference cannot be attributed to `FastTimer`; the benchmarks can be rerun when the load is lower. The timer is race-safe, with these timing characteristics:
 1. The timer updates every 1 second, so the logging time can be at most 1 second behind the real time.
 2. Concurrent readers may observe adjacent snapshots within a few milliseconds of an update, so concurrent logging messages can temporarily differ by 1 second. eg:
 ```
@@ -139,7 +139,7 @@ func main() {
 ```
 
 The `ConcurrentFileWriter` is designed for high concurrency applications.
-It is about 140% faster than `BufferedFileWriter` at 6C12H by reducing the lock overhead, but a little slower at single thread.  
+See [Benchmarks](#benchmarks) for the measurements. The file-writer benchmarks use different buffer sizes, so they are not a controlled head-to-head comparison.
 **Note**: The order of logging records from different cpu cores within each 0.1 second is random.
 
 ## Notes
@@ -178,8 +178,9 @@ A `ConcurrentFileWriter` gives each of its shards (one per P, counted by `GOMAXP
 
 ### Platform
 
-go1.26.3 darwin/arm64
+go1.27.5 darwin/arm64
 cpu: Apple M1 Pro
+GOMAXPROCS: 10
 
 Command:
 
@@ -189,34 +190,39 @@ go test -run '^$' -bench . -benchmem -count=6 ./log
 
 ### Result
 
-| Name | Time/op | Alloc/op | Allocs/op |
+Samples were collected on a shared host. Time/op shows the median of six runs; the range in parentheses is the minimum and maximum. Parallel results vary with host load.
+
+| Name | Time/op (median, range) | Alloc/op | Allocs/op |
 | :--- | :---: | :---: | :---: |
-| DiscardLogger | 206.9ns ± 1% | 0B | 0 |
-| DiscardLoggerNoSource | 51.22ns ± 3% | 0B | 0 |
-| DiscardLoggerParallel | 32.93ns ± 14% | 0B | 0 |
-| DiscardLoggerWithArgs | 301.6ns ± 1% | 40B | 2 |
-| DiscardLoggerWithArgsParallel | 66.89ns ± 7% | 40B | 2 |
-| DiscardLoggerWithoutTimer | 287.0ns ± 1% | 0B | 0 |
-| DiscardLoggerWithoutTimerParallel | 47.34ns ± 9% | 0B | 0 |
-| NopLog | 0.9649ns ± 1% | 0B | 0 |
-| NopLogParallel | 0.2687ns ± 2% | 0B | 0 |
-| MultiLevels | 1.408µs ± 3% | 0B | 0 |
-| MultiLevelsParallel | 167.0ns ± 17% | 0B | 0 |
-| BufferedFileLogger | 234.5ns ± 3% | 0B | 0 |
-| BufferedFileLoggerParallel | 307.5ns ± 2% | 0B | 0 |
-| ConcurrentFileLogger | 243.8ns ± 3% | 41B | 0 |
-| ConcurrentFileLoggerParallel | 119.5ns ± 5% | 8.5B | 0 |
+| DiscardLogger | 239.65 ns (238.3–240.8) | 0B | 0 |
+| DiscardLoggerNoSource | 78.48 ns (78.42–78.63) | 0B | 0 |
+| MixedLevelCaller | 81.08 ns (80.94–81.41) | 0B | 0 |
+| DiscardLoggerParallel | 36.735 ns (34.98–41.50) | 0B | 0 |
+| DiscardLoggerWithArgs | 325.85 ns (325.6–327.4) | 40B | 2 |
+| DiscardLoggerWithArgsParallel | 73.72 ns (72.66–75.86) | 40B | 2 |
+| DiscardLoggerWithoutTimer | 317.15 ns (312.9–318.4) | 0B | 0 |
+| DiscardLoggerWithoutTimerParallel | 52.46 ns (50.93–58.91) | 0B | 0 |
+| NopLog | 0.97845 ns (0.9748–0.9821) | 0B | 0 |
+| NopLogParallel | 0.2787 ns (0.2758–0.2833) | 0B | 0 |
+| MultiLevels | 1.452 µs (1.443–1.472) | 0B | 0 |
+| MultiLevelsParallel | 217.7 ns (203.8–233.1) | 0B | 0 |
+| BufferedFileLogger | 239.3 ns (229.1–258.6) | 0B | 0 |
+| BufferedFileLoggerParallel | 314.9 ns (310.4–337.1) | 0B | 0 |
+| ConcurrentFileLogger | 242.55 ns (238.6–248.9) | 0B | 0 |
+| ConcurrentFileLoggerParallel | 50.73 ns (48.43–53.69) | 0B | 0 |
 
 * DiscardLogger: writes logs to `io.Discard`
 * DiscardLoggerNoSource: same as above but using a format without caller (`%s`/`%S`)
+* MixedLevelCaller: an Info handler without caller and an Error handler with caller; measures the Info path
 * DiscardLoggerWithArgs: same as DiscardLogger but formats `Infof("count=%d name=%s", i, "test")`
-* DiscardLoggerWithoutTimer: the same as above but without fast timer
+* DiscardLoggerWithoutTimer: same as DiscardLogger but without fast timer
 * NopLog: skips logs with lower level than the logger or handler
-* MultiLevels: writes 5 levels of logs to 5 levels handlers of a warning level logger
+* MultiLevels: calls all five levels per iteration with one handler per level. The logger filters out Debug and Info, so it records only Warn, Error and Crit.
 * BufferedFileLogger: writes logs to a disk file
 * ConcurrentFileLogger: writes logs to a disk file with `ConcurrentFileWriter`
+* `BufferedFileLogger` uses its default 4 MiB buffer; `ConcurrentFileLogger` uses an 8 MiB buffer
 
-Except for `DiscardLoggerNoSource`, all the logs include 4 parts: level, time, caller and message. This is an example output of the benchmarks:
+Where the formatter includes a source directive, the record contains the level, time, caller and message. This is an example output of `DiscardLogger`:
 
 ```
 [I 2018-11-20 17:05:37 log_test:118] test
