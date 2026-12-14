@@ -305,6 +305,105 @@ func TestNeedsCaller(t *testing.T) {
 	}
 }
 
+func TestNeedsCallerFor(t *testing.T) {
+	infoWriter := &captureWriter{}
+	errorWriter := &captureWriter{}
+
+	infoHandler := NewHandler(InfoLevel, ParseFormat("[%l %D %T] %m"))
+	infoHandler.AddWriter(infoWriter)
+	errorHandler := NewHandler(ErrorLevel, DefaultFormatter)
+	errorHandler.AddWriter(errorWriter)
+
+	l := NewLogger(InfoLevel)
+	l.AddHandler(infoHandler)
+	l.AddHandler(errorHandler)
+	defer l.Close()
+
+	// The aggregate query keeps its meaning: some handler renders the source.
+	if !l.NeedsCaller() {
+		t.Fatal("logger with a source handler should need the caller")
+	}
+
+	levels := []struct {
+		level Level
+		need  bool
+	}{
+		{DebugLevel, false}, // below every handler's level
+		{InfoLevel, false},  // handled by the no-source handler only
+		{WarnLevel, false},  // handled by the no-source handler only
+		{ErrorLevel, true},  // handled by the source handler
+		{CritLevel, true},   // handled by the source handler
+	}
+	for _, tt := range levels {
+		if got := l.NeedsCallerFor(tt.level); got != tt.need {
+			t.Errorf("NeedsCallerFor(%d) = %v, want %v", tt.level, got, tt.need)
+		}
+	}
+
+	// Out-of-range levels are answered without indexing out of bounds.
+	if l.NeedsCallerFor(Level(numLevels)) {
+		t.Error("the first out-of-range level should not need the caller")
+	}
+	if l.NeedsCallerFor(disabledLevel) {
+		t.Error("the disabled level should not need the caller")
+	}
+
+	// Only records handled by the source handler carry a source token.
+	l.Infof("info message")
+	infoContent := infoWriter.String()
+	if !strings.Contains(infoContent, "info message") {
+		t.Fatalf("info log is %q", infoContent)
+	}
+	if strings.Contains(infoContent, "log_test:") {
+		t.Errorf("info record should have no source token: %q", infoContent)
+	}
+
+	l.Errorf("error message")
+	errorContent := errorWriter.String()
+	if !strings.Contains(errorContent, "error message") {
+		t.Fatalf("error log is %q", errorContent)
+	}
+	if !strings.Contains(errorContent, "log_test:") {
+		t.Errorf("error record should have a source token: %q", errorContent)
+	}
+
+	// A logger whose handlers never render the source needs no caller at any level.
+	noSource := NewLogger(DebugLevel)
+	noSource.AddHandler(NewHandler(DebugLevel, ParseFormat("[%l %D %T] %m")))
+	defer noSource.Close()
+	if noSource.NeedsCaller() {
+		t.Error("no-source logger should not need the caller")
+	}
+	for level := DebugLevel; level <= CritLevel; level++ {
+		if noSource.NeedsCallerFor(level) {
+			t.Errorf("no-source logger should not need the caller for level %d", level)
+		}
+	}
+
+	// A nil formatter is conservatively treated as needing the caller, per level.
+	nilFmt := NewLogger(InfoLevel)
+	nilFmt.AddHandler(&Handler{level: WarnLevel})
+	defer nilFmt.Close()
+	if !nilFmt.NeedsCaller() {
+		t.Error("logger with a nil-formatter handler should need the caller")
+	}
+	if nilFmt.NeedsCallerFor(InfoLevel) {
+		t.Error("a level below the nil-formatter handler should not need the caller")
+	}
+	if !nilFmt.NeedsCallerFor(WarnLevel) || !nilFmt.NeedsCallerFor(CritLevel) {
+		t.Error("a level handled by the nil-formatter handler should need the caller")
+	}
+
+	// The per-level state does not depend on the order the handlers are added in.
+	reversed := NewLogger(InfoLevel)
+	reversed.AddHandler(NewHandler(ErrorLevel, DefaultFormatter))
+	reversed.AddHandler(NewHandler(InfoLevel, ParseFormat("[%l %D %T] %m")))
+	defer reversed.Close()
+	if reversed.NeedsCallerFor(InfoLevel) || !reversed.NeedsCallerFor(ErrorLevel) {
+		t.Error("per-level caller state depends on the handler order")
+	}
+}
+
 func TestNewStdoutLogger(t *testing.T) {
 	l := NewStdoutLogger()
 	if l.IsEnabledFor(DebugLevel) {

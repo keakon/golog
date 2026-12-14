@@ -21,6 +21,9 @@ const (
 	disabledLevel Level = ^Level(0)
 )
 
+// numLevels is the number of levels from DebugLevel to CritLevel.
+const numLevels = int(CritLevel) + 1
+
 var (
 	levelNames = []byte("DIWEC")
 
@@ -57,11 +60,12 @@ type Record struct {
 
 // A Logger is a leveled logger with several handlers.
 type Logger struct {
-	handlers    []*Handler
-	minLevel    Level // the min level of the logger and its handlers
-	level       Level // the lowest acceptable level of the logger
-	isInternal  bool
-	needsCaller bool // whether any handler's formatter renders the source (%s/%S)
+	handlers     []*Handler
+	minLevel     Level // the min level of the logger and its handlers
+	level        Level // the lowest acceptable level of the logger
+	isInternal   bool
+	needsCaller  bool  // whether any handler's formatter renders the source (%s/%S)
+	callerLevels uint8 // bit i is set when a level-i record's source is rendered by some handler
 }
 
 // NewLogger creates a new Logger of the given level.
@@ -80,6 +84,11 @@ func (l *Logger) AddHandler(h *Handler) {
 	// formatter is treated conservatively as needing the caller.
 	if h.formatter == nil || h.formatter.needsCaller {
 		l.needsCaller = true
+		// This handler handles every level from its own upwards; records below
+		// its level are ignored by it, so they may not need the caller.
+		for lv := h.level; int(lv) < numLevels; lv++ {
+			l.callerLevels |= 1 << lv
+		}
 	}
 
 	if len(l.handlers) > 1 {
@@ -112,6 +121,17 @@ func (l *Logger) GetMinLevel() Level {
 // logging methods skip the Caller() stack walk.
 func (l *Logger) NeedsCaller() bool {
 	return l.needsCaller
+}
+
+// NeedsCallerFor reports whether a record of the given level has its source file
+// and line rendered by at least one handler, i.e. whether the logging methods
+// must call Caller() for that level.
+// Levels above CritLevel report false.
+func (l *Logger) NeedsCallerFor(level Level) bool {
+	if int(level) >= numLevels {
+		return false
+	}
+	return l.callerLevels&(1<<level) != 0
 }
 
 // Log logs a message with context.
@@ -164,7 +184,7 @@ func (l *Logger) Debug(args ...interface{}) {
 	if l.IsEnabledFor(DebugLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(DebugLevel) {
 			file, line = Caller(1) // deeper caller will be more expensive
 		}
 		l.Log(DebugLevel, file, line, "", args...)
@@ -176,7 +196,7 @@ func (l *Logger) Debugf(msg string, args ...interface{}) {
 	if l.IsEnabledFor(DebugLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(DebugLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(DebugLevel, file, line, msg, args...)
@@ -188,7 +208,7 @@ func (l *Logger) Info(args ...interface{}) {
 	if l.IsEnabledFor(InfoLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(InfoLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(InfoLevel, file, line, "", args...)
@@ -200,7 +220,7 @@ func (l *Logger) Infof(msg string, args ...interface{}) {
 	if l.IsEnabledFor(InfoLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(InfoLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(InfoLevel, file, line, msg, args...)
@@ -212,7 +232,7 @@ func (l *Logger) Warn(args ...interface{}) {
 	if l.IsEnabledFor(WarnLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(WarnLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(WarnLevel, file, line, "", args...)
@@ -224,7 +244,7 @@ func (l *Logger) Warnf(msg string, args ...interface{}) {
 	if l.IsEnabledFor(WarnLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(WarnLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(WarnLevel, file, line, msg, args...)
@@ -236,7 +256,7 @@ func (l *Logger) Error(args ...interface{}) {
 	if l.IsEnabledFor(ErrorLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(ErrorLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(ErrorLevel, file, line, "", args...)
@@ -248,7 +268,7 @@ func (l *Logger) Errorf(msg string, args ...interface{}) {
 	if l.IsEnabledFor(ErrorLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(ErrorLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(ErrorLevel, file, line, msg, args...)
@@ -260,7 +280,7 @@ func (l *Logger) Crit(args ...interface{}) {
 	if l.IsEnabledFor(CritLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(CritLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(CritLevel, file, line, "", args...)
@@ -272,7 +292,7 @@ func (l *Logger) Critf(msg string, args ...interface{}) {
 	if l.IsEnabledFor(CritLevel) {
 		var file string
 		var line int
-		if l.needsCaller {
+		if l.NeedsCallerFor(CritLevel) {
 			file, line = Caller(1)
 		}
 		l.Log(CritLevel, file, line, msg, args...)

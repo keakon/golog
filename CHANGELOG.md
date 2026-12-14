@@ -18,11 +18,19 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- The logging methods now skip the `Caller()` stack walk when no handler's
-  formatter renders the source location (no `%s`/`%S` directive). `Caller()` is
-  the dominant cost of a discarded log call; on Apple M1 Pro / Go 1.26.3,
-  `BenchmarkDiscardLoggerNoSource` is ~51 ns/op vs ~207 ns/op for the default
-  source-rendering format.
+- The logging methods now decide per level whether the source location is
+  rendered, so a record whose level is covered only by formatters without a
+  `%s`/`%S` directive skips the `Caller()` stack walk, while a level covered by a
+  source-rendering handler still captures it. `Caller()` is the dominant cost of
+  a discarded log call. `SetDefaultLogger` makes the same per-level choice for
+  the package-level `log` functions when it runs, and still captures the
+  enabled levels then, so configure the logger, its handlers and formatters
+  first and call `SetDefaultLogger` again after changing them. The functions it
+  installs now also capture the logger itself: a copied function such as
+  `f := log.Info` keeps using that logger after a later `SetDefaultLogger` call,
+  including `SetDefaultLogger(nil)`, instead of reading the current default
+  logger on each call. Complete all configuration before concurrent logging
+  starts.
 - The default formatter, timed rotating formatter, and common no-source formatter
   now use direct fast paths instead of the generic `FormatPart` interface loop.
   This removes the default-path overhead introduced by on-demand caller detection:
@@ -48,6 +56,9 @@ All notable changes to this project will be documented in this file.
 
 - `Formatter.NeedsCaller()` and `Logger.NeedsCaller()` report whether the source
   location is rendered (i.e. whether `Caller()` is needed).
+- `Logger.NeedsCallerFor(level)` reports whether a record of that level has its
+  source file and line rendered by at least one handler, so a mixed logger can
+  skip `Caller()` only for the levels without a source-rendering handler.
 - `BenchmarkDiscardLoggerNoSource` measures the logging hot path on a format
   without a source directive, as a control for `BenchmarkDiscardLogger`.
 - CI gained a `lint` job that runs `gofmt`, `go vet`, and `staticcheck`.

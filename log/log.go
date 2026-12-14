@@ -41,96 +41,41 @@ var (
 	logfVars = [5]*func(msg string, args ...interface{}){
 		&Debugf, &Infof, &Warnf, &Errorf, &Critf,
 	}
-
-	logFuncs = [5]func(args ...interface{}){
-		func(args ...interface{}) {
-			file, line := golog.Caller(1) // deeper caller would be more expensive; do not init these via a loop
-			defaultLogger.Log(golog.DebugLevel, file, line, "", args...)
-		},
-		func(args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.InfoLevel, file, line, "", args...)
-		},
-		func(args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.WarnLevel, file, line, "", args...)
-		},
-		func(args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.ErrorLevel, file, line, "", args...)
-		},
-		func(args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.CritLevel, file, line, "", args...)
-		},
-	}
-
-	logfFuncs = [5]func(msg string, args ...interface{}){
-		func(msg string, args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.DebugLevel, file, line, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.InfoLevel, file, line, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.WarnLevel, file, line, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.ErrorLevel, file, line, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			file, line := golog.Caller(1)
-			defaultLogger.Log(golog.CritLevel, file, line, msg, args...)
-		},
-	}
-
-	// logFuncsNoCaller / logfFuncsNoCaller mirror the variants above but skip the
-	// Caller() stack walk. They are selected by SetDefaultLogger when the logger's
-	// format does not render the source location (no %s/%S), avoiding ~50% of the
-	// per-call cost on those formats.
-	logFuncsNoCaller = [5]func(args ...interface{}){
-		func(args ...interface{}) {
-			defaultLogger.Log(golog.DebugLevel, "", 0, "", args...)
-		},
-		func(args ...interface{}) {
-			defaultLogger.Log(golog.InfoLevel, "", 0, "", args...)
-		},
-		func(args ...interface{}) {
-			defaultLogger.Log(golog.WarnLevel, "", 0, "", args...)
-		},
-		func(args ...interface{}) {
-			defaultLogger.Log(golog.ErrorLevel, "", 0, "", args...)
-		},
-		func(args ...interface{}) {
-			defaultLogger.Log(golog.CritLevel, "", 0, "", args...)
-		},
-	}
-
-	logfFuncsNoCaller = [5]func(msg string, args ...interface{}){
-		func(msg string, args ...interface{}) {
-			defaultLogger.Log(golog.DebugLevel, "", 0, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			defaultLogger.Log(golog.InfoLevel, "", 0, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			defaultLogger.Log(golog.WarnLevel, "", 0, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			defaultLogger.Log(golog.ErrorLevel, "", 0, msg, args...)
-		},
-		func(msg string, args ...interface{}) {
-			defaultLogger.Log(golog.CritLevel, "", 0, msg, args...)
-		},
-	}
 )
 
+func makeLogFunc(l *golog.Logger, level golog.Level) func(args ...interface{}) {
+	if !l.IsEnabledFor(level) {
+		return nop
+	}
+	if !l.NeedsCallerFor(level) {
+		return func(args ...interface{}) {
+			l.Log(level, "", 0, "", args...)
+		}
+	}
+	return func(args ...interface{}) {
+		file, line := golog.Caller(1)
+		l.Log(level, file, line, "", args...)
+	}
+}
+
+func makeLogfFunc(l *golog.Logger, level golog.Level) func(msg string, args ...interface{}) {
+	if !l.IsEnabledFor(level) {
+		return nopf
+	}
+	if !l.NeedsCallerFor(level) {
+		return func(msg string, args ...interface{}) {
+			l.Log(level, "", 0, msg, args...)
+		}
+	}
+	return func(msg string, args ...interface{}) {
+		file, line := golog.Caller(1)
+		l.Log(level, file, line, msg, args...)
+	}
+}
+
 // SetLogFunc sets the log function with the specified level for the defaultLogger.
-// This function should be called before SetDefaultLogger.
+// SetDefaultLogger should be called before this function. Changing the default
+// logger overwrites functions set here.
 func SetLogFunc(f func(args ...interface{}), level golog.Level) {
 	if int(level) < len(logVars) {
 		*logVars[level] = f
@@ -138,7 +83,8 @@ func SetLogFunc(f func(args ...interface{}), level golog.Level) {
 }
 
 // SetLogfFunc sets the logf function with the specified level for the defaultLogger.
-// This function should be called before SetDefaultLogger.
+// SetDefaultLogger should be called before this function. Changing the default
+// logger overwrites functions set here.
 func SetLogfFunc(f func(msg string, args ...interface{}), level golog.Level) {
 	if int(level) < len(logfVars) {
 		*logfVars[level] = f
@@ -148,6 +94,11 @@ func SetLogfFunc(f func(msg string, args ...interface{}), level golog.Level) {
 // SetDefaultLogger sets the logger as the defaultLogger.
 // The logging functions in this package use it as their logger.
 // This function should be called before using the logging functions below.
+//
+// The package-level functions capture the logger and its enabled levels and
+// caller requirements when this function is called. Configure the logger and
+// its handlers before calling SetDefaultLogger, and complete configuration
+// before starting concurrent logging.
 func SetDefaultLogger(l *golog.Logger) {
 	defaultLogger = l
 	if l == nil {
@@ -157,19 +108,9 @@ func SetDefaultLogger(l *golog.Logger) {
 		}
 		return
 	}
-	minLevel := l.GetMinLevel()
-	needsCaller := l.NeedsCaller()
 	for level := golog.DebugLevel; level <= golog.CritLevel; level++ {
-		if level < minLevel {
-			*logVars[level] = nop
-			*logfVars[level] = nopf
-		} else if needsCaller {
-			*logVars[level] = logFuncs[level]
-			*logfVars[level] = logfFuncs[level]
-		} else {
-			*logVars[level] = logFuncsNoCaller[level]
-			*logfVars[level] = logfFuncsNoCaller[level]
-		}
+		*logVars[level] = makeLogFunc(l, level)
+		*logfVars[level] = makeLogfFunc(l, level)
 	}
 }
 

@@ -139,7 +139,9 @@ It is about 140% faster than `BufferedFileWriter` at 6C12H by reducing the lock 
 
 `ConsoleWriter.Close` and `DiscardWriter.Close` are no-op operations because they do not own an operating-system resource that should be closed by this package.
 
-Configure loggers, handlers, and the package-level default logger before starting concurrent logging. Concurrent logging is safe after configuration is complete.
+Configure loggers, handlers, and the package-level default logger before starting concurrent logging. For package-level logging, finish configuring the logger, all handlers, and their formatters before calling `log.SetDefaultLogger`; concurrent logging is safe after configuration is complete.
+
+`SetDefaultLogger` builds package-level `log` functions from the logger's enabled levels and per-level caller requirements at that moment. This avoids checking the logger's enabled level and caller requirement on every package-level call, work identified in profiling and benchmarks as hot-path cost. A level disabled when `SetDefaultLogger` runs stays a no-op if a later `AddHandler` lowers the logger's minimum level. A source handler added later receives `???` rather than a caller captured by the package-level function. Call `SetDefaultLogger` again after configuration changes if the package-level functions must reflect them. Each generated function closes over that logger: copying `f := log.Info` preserves that logger even after a later `SetDefaultLogger` changes the package-level function variables. `SetDefaultLogger(nil)` sets the package-level variables to no-ops but does not change previously copied functions. Call `log.SetLogFunc` and `log.SetLogfFunc` after `SetDefaultLogger`; the next call to `SetDefaultLogger` replaces the functions they installed.
 
 ## Benchmarks
 
