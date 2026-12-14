@@ -15,6 +15,19 @@ All notable changes to this project will be documented in this file.
 - File writer tests and benchmarks now use per-test temporary directories instead
   of shared `os.TempDir()` paths, eliminating cross-test interference when suites
   are run concurrently.
+- Windows file writers now request the write access rights of `os.OpenFile`
+  with `O_APPEND` on current Go releases: `FILE_APPEND_DATA` plus the rest of
+  `GENERIC_WRITE` except `FILE_WRITE_DATA`. The `*os.File` returned by
+  `NewFileWriter` can call `Sync()` (FlushFileBuffers) while writes stay
+  append-only; `GENERIC_WRITE` is not used because it may grant
+  `FILE_WRITE_DATA`.
+- When the extended-length path retry fails on Windows, the returned
+  `*os.PathError` now reports the retry failure as its cause, with the original
+  caller path and the first error kept as context, instead of returning the
+  initial `ERROR_FILENAME_EXCED_RANGE`.
+- A long relative path that qualifies for the extended-length retry is resolved
+  before the retry, so a relative path under a UNC working directory is retried
+  as `\\?\UNC\server\share\...`.
 
 ### Changed
 
@@ -51,6 +64,22 @@ All notable changes to this project will be documented in this file.
   `bufferSize/GOMAXPROCS` (floored at 4 KiB) so the total reserved memory stays
   ~`bufferSize` regardless of core count. Closed writers also release their shard
   buffers.
+- File writer constructors now create new log files with mode `0600` instead of
+  `0644` on the Unix implementation used by every GOOS with the `unix` build
+  tag (Linux, macOS, the BSDs, Solaris, illumos, AIX, Android and iOS); the
+  process umask may narrow that further. On Windows the file is created without
+  an explicit ACL and inherits the ACL of its parent directory. Existing files
+  keep their permissions on every platform.
+- File writer constructors now reject a symbolic link in the final path
+  component as part of the open: the Unix implementation uses `O_NOFOLLOW`;
+  Windows opens with `FILE_FLAG_OPEN_REPARSE_POINT` and rejects a symbolic link,
+  junction or other reparse point on the returned handle. Symbolic links in
+  parent directories are still followed, and rotation reopens through the same
+  check. Device aliases that are symbolic links, such as `/dev/stdout` and
+  `/dev/stderr` on Linux and macOS, are rejected too; use `NewStdoutWriter` or
+  `NewStderrWriter` for the standard streams. Every other GOOS (for example
+  plan9, js/wasm and wasip1) uses the fail-closed implementation and returns
+  `ErrUnsupportedPlatform` after their pre-open argument checks pass.
 
 ### Added
 
@@ -59,6 +88,9 @@ All notable changes to this project will be documented in this file.
 - `Logger.NeedsCallerFor(level)` reports whether a record of that level has its
   source file and line rendered by at least one handler, so a mixed logger can
   skip `Caller()` only for the levels without a source-rendering handler.
+- `ErrUnsupportedPlatform` is returned by the file writer constructors on GOOS
+  targets that are neither Unix nor Windows, after their pre-open argument
+  checks pass.
 - `BenchmarkDiscardLoggerNoSource` measures the logging hot path on a format
   without a source directive, as a control for `BenchmarkDiscardLogger`.
 - CI gained a `lint` job that runs `gofmt`, `go vet`, and `staticcheck`.

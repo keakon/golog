@@ -16,9 +16,7 @@ func TestConcurrentFileWriterRace(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "test-concurrent-race.log")
 	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 
 	var expectedSize int64
 	for i := 0; i < goroutines; i++ {
@@ -72,9 +70,7 @@ func TestConcurrentFileWriterCloseRace(t *testing.T) {
 	for iter := 0; iter < iterations; iter++ {
 		path := filepath.Join(dir, fmt.Sprintf("test-close-race-%d.log", iter))
 		w, err := NewConcurrentFileWriter(path, BufferSize(1024))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireFileWriter(t, err)
 
 		var wg sync.WaitGroup
 		wg.Add(3)
@@ -121,9 +117,7 @@ func TestConcurrentFileWriterCloseRace(t *testing.T) {
 func TestConcurrentFileWriterMultipleClose(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test-multi-close.log")
 	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 
 	const goroutines = 50
 	var wg sync.WaitGroup
@@ -148,9 +142,7 @@ func TestBufferedFileWriterConcurrentWriteClose(t *testing.T) {
 	for iter := 0; iter < iterations; iter++ {
 		path := filepath.Join(dir, fmt.Sprintf("test-buffered-race-%d.log", iter))
 		w, err := NewBufferedFileWriter(path, BufferSize(1024))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireFileWriter(t, err)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -189,9 +181,7 @@ func TestRotatingFileWriterConcurrentWriteClose(t *testing.T) {
 	for iter := 0; iter < iterations; iter++ {
 		path := filepath.Join(dir, fmt.Sprintf("test-rotating-race-%d.log", iter))
 		w, err := NewRotatingFileWriter(path, 1024, 2, BufferSize(512))
-		if err != nil {
-			t.Fatal(err)
-		}
+		requireFileWriter(t, err)
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -259,9 +249,7 @@ func TestConcurrentFileWriterHighLoad(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "test-high-load.log")
 	w, err := NewConcurrentFileWriter(path, BufferSize(8192))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 
 	data := make([]byte, dataSize)
 	for i := 0; i < dataSize-1; i++ {
@@ -323,9 +311,7 @@ func TestBufferedFileWriterHighLoad(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "test-buffered-high-load.log")
 	w, err := NewBufferedFileWriter(path, BufferSize(8192))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 
 	data := make([]byte, dataSize)
 	for i := 0; i < dataSize-1; i++ {

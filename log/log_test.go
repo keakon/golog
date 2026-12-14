@@ -29,6 +29,21 @@ func nextCallerLocation(t *testing.T) (string, int) {
 	}
 	return file, line + 1
 }
+
+func requireFileWriterBenchmark(b *testing.B, err error) {
+	b.Helper()
+	if err == nil {
+		return
+	}
+	if errors.Is(err, golog.ErrUnsupportedPlatform) {
+		if fileWriterSupported {
+			b.Fatalf("file writer constructor returned ErrUnsupportedPlatform on a supported platform: %v", err)
+		}
+		b.Skipf("file writers are not supported on this platform: %v", err)
+	}
+	b.Fatal(err)
+}
+
 func errorFunc(args ...interface{}) {
 	if len(args) == 1 {
 		arg := args[0]
@@ -893,9 +908,7 @@ func BenchmarkBufferedFileLogger(b *testing.B) {
 
 	path := filepath.Join(b.TempDir(), "test.log")
 	w, err := golog.NewBufferedFileWriter(path)
-	if err != nil {
-		b.Error(err)
-	}
+	requireFileWriterBenchmark(b, err)
 	h := golog.NewHandler(golog.InfoLevel, golog.DefaultFormatter)
 	h.AddWriter(w)
 	l := golog.NewLogger(golog.InfoLevel)
@@ -916,9 +929,7 @@ func BenchmarkBufferedFileLoggerParallel(b *testing.B) {
 
 	path := filepath.Join(b.TempDir(), "test.log")
 	w, err := golog.NewBufferedFileWriter(path)
-	if err != nil {
-		b.Error(err)
-	}
+	requireFileWriterBenchmark(b, err)
 	h := golog.NewHandler(golog.InfoLevel, golog.DefaultFormatter)
 	h.AddWriter(w)
 	l := golog.NewLogger(golog.InfoLevel)
@@ -941,9 +952,7 @@ func BenchmarkConcurrentFileLogger(b *testing.B) {
 
 	path := filepath.Join(b.TempDir(), "test.log")
 	w, err := golog.NewConcurrentFileWriter(path, golog.BufferSize(1024*1024*8))
-	if err != nil {
-		b.Error(err)
-	}
+	requireFileWriterBenchmark(b, err)
 	h := golog.NewHandler(golog.InfoLevel, golog.DefaultFormatter)
 	h.AddWriter(w)
 	l := golog.NewLogger(golog.InfoLevel)
@@ -964,9 +973,7 @@ func BenchmarkConcurrentFileLoggerParallel(b *testing.B) {
 
 	path := filepath.Join(b.TempDir(), "test.log")
 	w, err := golog.NewConcurrentFileWriter(path, golog.BufferSize(1024*1024*8))
-	if err != nil {
-		b.Error(err)
-	}
+	requireFileWriterBenchmark(b, err)
 	h := golog.NewHandler(golog.InfoLevel, golog.DefaultFormatter)
 	h.AddWriter(w)
 	l := golog.NewLogger(golog.InfoLevel)

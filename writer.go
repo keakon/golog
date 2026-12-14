@@ -27,12 +27,18 @@ const (
 	minShardBufferSize = 4 * 1024
 
 	fileFlag      = os.O_WRONLY | os.O_CREATE | os.O_APPEND
-	fileMode      = 0644
+	fileMode      = 0600
 	flushDuration = time.Millisecond * 100
 
 	rotateByDateFormat = "-20060102.log"   // -YYYYmmdd.log
 	rotateByHourFormat = "-2006010215.log" // -YYYYmmddHH.log
 )
+
+// ErrUnsupportedPlatform is returned by the file writer constructors after
+// their arguments have been validated, when this package's openLogFile
+// implementation cannot reject a symbolic link as part of the open itself. The
+// constructors fail closed instead of using a separate pre-open check.
+var ErrUnsupportedPlatform = errors.New("golog: file log writers are not supported on this platform")
 
 // RotateDuration specifies rotate duration type, should be either RotateByDate or RotateByHour.
 type RotateDuration uint8
@@ -86,7 +92,7 @@ func (w *ConsoleWriter) Close() error {
 
 // NewFileWriter creates a FileWriter by its path.
 func NewFileWriter(path string) (*os.File, error) {
-	return os.OpenFile(path, fileFlag, fileMode)
+	return openLogFile(path)
 }
 
 type bufferedFileWriter struct {
@@ -139,7 +145,7 @@ func initBufferedFileWriter(w *BufferedFileWriter, f *os.File, options []Buffere
 
 // NewBufferedFileWriter creates a new BufferedFileWriter.
 func NewBufferedFileWriter(path string, options ...BufferedFileWriterOption) (*BufferedFileWriter, error) {
-	f, err := os.OpenFile(path, fileFlag, fileMode)
+	f, err := openLogFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -254,7 +260,7 @@ func NewRotatingFileWriter(path string, maxSize uint64, backupCount uint8, optio
 		return nil, errors.New("backupCount cannot be 0")
 	}
 
-	f, err := os.OpenFile(path, fileFlag, fileMode)
+	f, err := openLogFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +356,7 @@ func (w *RotatingFileWriter) rotate() error {
 		return err
 	}
 
-	f, err := os.OpenFile(w.path, fileFlag, fileMode)
+	f, err := openLogFile(w.path)
 	if err != nil {
 		w.file = nil
 		w.buffer = nil
@@ -557,7 +563,7 @@ func openTimedRotatingFile(path string, rotateDuration RotateDuration) (*os.File
 		return nil, errors.New("invalid rotateDuration")
 	}
 
-	return os.OpenFile(path+pathSuffix, fileFlag, fileMode)
+	return openLogFile(path + pathSuffix)
 }
 
 // nextRotateDuration returns the next rotate duration for the rotateTimer.
@@ -588,7 +594,7 @@ type ConcurrentFileWriter struct {
 
 // NewConcurrentFileWriter creates a new ConcurrentFileWriter.
 func NewConcurrentFileWriter(path string, options ...BufferedFileWriterOption) (*ConcurrentFileWriter, error) {
-	f, err := os.OpenFile(path, fileFlag, fileMode)
+	f, err := openLogFile(path)
 	if err != nil {
 		return nil, err
 	}

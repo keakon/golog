@@ -17,13 +17,9 @@ func TestLogger(t *testing.T) {
 	debugPath := filepath.Join(dir, "test_debug.log")
 
 	infoWriter, err := NewFileWriter(infoPath)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 	debugWriter, err := NewFileWriter(debugPath)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 
 	infoHandler := NewHandler(InfoLevel, DefaultFormatter)
 	infoHandler.AddWriter(infoWriter)
@@ -278,9 +274,7 @@ func TestNeedsCaller(t *testing.T) {
 	// source token is simply absent.
 	path := filepath.Join(t.TempDir(), "test_needscaller.log")
 	w, err := NewFileWriter(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 	h := NewHandler(InfoLevel, ParseFormat("[%l %D %T] %m"))
 	h.AddWriter(w)
 	l := NewLogger(InfoLevel)

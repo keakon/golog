@@ -53,7 +53,10 @@ func test() {
 
 ```go
 func main() {
-    w, _ := golog.NewBufferedFileWriter("test.log")
+    w, err := golog.NewBufferedFileWriter("test.log")
+    if err != nil {
+        panic(err)
+    }
     l := golog.NewLoggerWithWriter(w)
     defer l.Close()
 
@@ -65,7 +68,10 @@ func main() {
 
 ```go
 func main() {
-    w, _ := golog.NewTimedRotatingFileWriter("test", golog.RotateByDate, 30)
+    w, err := golog.NewTimedRotatingFileWriter("test", golog.RotateByDate, 30)
+    if err != nil {
+        panic(err)
+    }
     l := golog.NewLoggerWithWriter(w)
     defer l.Close()
 
@@ -121,7 +127,10 @@ The fast timer is about 30% faster than calling `time.Now()` for each logging re
 
 ```go
 func main() {
-    w, _ := golog.NewConcurrentFileWriter("test.log")
+    w, err := golog.NewConcurrentFileWriter("test.log")
+    if err != nil {
+        panic(err)
+    }
     l := golog.NewLoggerWithWriter(w)
     defer l.Close()
 
@@ -142,6 +151,20 @@ It is about 140% faster than `BufferedFileWriter` at 6C12H by reducing the lock 
 Configure loggers, handlers, and the package-level default logger before starting concurrent logging. For package-level logging, finish configuring the logger, all handlers, and their formatters before calling `log.SetDefaultLogger`; concurrent logging is safe after configuration is complete.
 
 `SetDefaultLogger` builds package-level `log` functions from the logger's enabled levels and per-level caller requirements at that moment. This avoids checking the logger's enabled level and caller requirement on every package-level call, work identified in profiling and benchmarks as hot-path cost. A level disabled when `SetDefaultLogger` runs stays a no-op if a later `AddHandler` lowers the logger's minimum level. A source handler added later receives `???` rather than a caller captured by the package-level function. Call `SetDefaultLogger` again after configuration changes if the package-level functions must reflect them. Each generated function closes over that logger: copying `f := log.Info` preserves that logger even after a later `SetDefaultLogger` changes the package-level function variables. `SetDefaultLogger(nil)` sets the package-level variables to no-ops but does not change previously copied functions. Call `log.SetLogFunc` and `log.SetLogfFunc` after `SetDefaultLogger`; the next call to `SetDefaultLogger` replaces the functions they installed.
+
+### Log files
+
+On every GOOS that satisfies Go's `unix` build tag (Linux, macOS, the BSDs, Solaris, illumos, AIX, Android and iOS), every file writer creates a log file with mode `0600`; the process umask may narrow that further, but it cannot widen it. On Windows the file is created without an explicit ACL, so it inherits the ACL of its parent directory: protect that directory or set the ACL your deployment needs. An existing file keeps its permissions on every platform, because the package never calls `chmod` or changes an ACL; add your own permissions step if a log collector has to read the file.
+
+On Windows the first open attempt uses the path exactly as the caller passed it, so the normal Win32 translation still applies: a trailing dot or space in the file name reaches the normalized name, just like with `os.OpenFile`. A path above the default 260 character limit is retried once in the extended-length `\\?\` form, but only when the open fails with `ERROR_FILENAME_EXCED_RANGE` and no component of the path ends with a dot or a space: the extended form takes names literally, so converting such a path could reach a different file. The conversion resolves the path to absolute form first, so a long relative path under a UNC working directory is retried as `\\?\UNC\server\share\...`. Every other failure is final, including a system that reports an over-long path with another error code; a caller that needs such a path can pass an absolute extended-length path explicitly and accept that it is taken literally.
+
+`NewFileWriter` returns the opened `*os.File`. On Windows that file is wrapped with `os.NewFile`, so it does not carry `os.OpenFile`'s append-mode flag: `WriteAt([]byte{}, off)` with `off > 0` returns `(0, nil)` instead of the error `WriteAt` returns on a file opened by `os.OpenFile` with `os.O_APPEND`. This is a compatibility limitation of the returned file and says nothing about non-empty `WriteAt` calls.
+
+The final path component must not be a symbolic link. The Unix implementation rejects it in the `O_NOFOLLOW` open; Windows opens the final component with `FILE_FLAG_OPEN_REPARSE_POINT` and rejects the handle when it is a symbolic link, junction or another reparse point. Either way the decision is made on the handle the writer actually uses, so it cannot be raced by swapping the path between a check and the open. Rotation reopens the log file through the same helper, so rotated files get the same mode and the same check. Symbolic links in parent directories are still followed: the check covers the log file itself.
+
+This also rejects device aliases that are symbolic links, such as `/dev/stdout` and `/dev/stderr` on Linux and macOS. Use `NewStdoutWriter` or `NewStderrWriter` to log to the standard streams.
+
+Every other GOOS target except Windows (for example plan9, js/wasm and wasip1) uses a fail-closed implementation: rather than open a path whose final component is not checked atomically, the file writer constructors return `ErrUnsupportedPlatform`. Their argument checks that run before the file open still come first, so an invalid `maxSize`, `backupCount` or `rotateDuration` is reported instead of `ErrUnsupportedPlatform`.
 
 ## Benchmarks
 

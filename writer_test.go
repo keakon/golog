@@ -92,9 +92,7 @@ func TestBufferedFileWriter(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "test.log")
 	w, err := NewBufferedFileWriter(path, BufferSize(bufferSize))
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -208,9 +206,7 @@ func TestRotatingFileWriter(t *testing.T) {
 	}
 
 	w, err := NewRotatingFileWriter(path, 128, 2)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 	stat, err := os.Stat(path)
 	if err != nil {
 		t.Error(err)
@@ -272,6 +268,8 @@ func TestRotatingFileWriter(t *testing.T) {
 }
 
 func TestTimedRotatingFileWriterByDate(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
 	dir := t.TempDir()
 	pathPrefix := filepath.Join(dir, "test")
 
@@ -300,9 +298,7 @@ func TestTimedRotatingFileWriterByDate(t *testing.T) {
 	}
 
 	w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByDate, 2)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 	path := pathPrefix + "-20181119.log"
 	checkFileSize(t, path, 0)
 
@@ -346,6 +342,8 @@ func TestTimedRotatingFileWriterByDate(t *testing.T) {
 }
 
 func TestTimedRotatingFileWriterByHour(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
 	dir := t.TempDir()
 	pathPrefix := filepath.Join(dir, "test")
 
@@ -369,9 +367,7 @@ func TestTimedRotatingFileWriterByHour(t *testing.T) {
 	}
 
 	w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByHour, 2)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 	path := pathPrefix + "-2018111916.log"
 	checkFileSize(t, path, 0)
 
@@ -418,9 +414,7 @@ func (w *badWriter) Close() error {
 func TestBadWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "error.log")
 	w, err := NewBufferedFileWriter(path)
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 
 	newLogger := NewLoggerWithWriter(w)
 	oldLogger := internalLogger
@@ -531,9 +525,7 @@ func TestNextRotateDuration(t *testing.T) {
 func TestConcurrentFileWriter(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.log")
 	w, err := NewConcurrentFileWriter(path, BufferSize(1024*1024))
-	if err != nil {
-		t.Error(err)
-	}
+	requireFileWriter(t, err)
 
 	f, err := os.Open(path)
 	if err != nil {
@@ -649,9 +641,7 @@ func TestConcurrentFileWriter(t *testing.T) {
 
 func TestConcurrentFileWriterLazyBuffersAndCloseRelease(t *testing.T) {
 	w, err := NewConcurrentFileWriter(filepath.Join(t.TempDir(), "test.log"), BufferSize(1024))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 	if w.cpuCount != runtime.GOMAXPROCS(0) {
 		t.Fatalf("shard count is %d, expected GOMAXPROCS %d", w.cpuCount, runtime.GOMAXPROCS(0))
 	}
@@ -695,9 +685,7 @@ func TestConcurrentFileWriterGOMAXPROCSIncrease(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), "test.log")
 	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 	if w.cpuCount != 1 {
 		t.Fatalf("writer should be created with one shard, got %d", w.cpuCount)
 	}
@@ -745,9 +733,7 @@ func TestConcurrentFileWriterShardBufferScaling(t *testing.T) {
 
 	const bufferSize = 1024 * 1024
 	w, err := NewConcurrentFileWriter(filepath.Join(t.TempDir(), "test.log"), BufferSize(bufferSize))
-	if err != nil {
-		t.Fatal(err)
-	}
+	requireFileWriter(t, err)
 	defer w.Close()
 
 	if w.cpuCount != 4 {
@@ -757,5 +743,280 @@ func TestConcurrentFileWriterShardBufferScaling(t *testing.T) {
 	// stays ~bufferSize regardless of core count instead of bufferSize per shard.
 	if want := uint32(bufferSize) / 4; w.shardBufferSize != want {
 		t.Fatalf("shard buffer size is %d, expected %d", w.shardBufferSize, want)
+	}
+}
+
+// fileWriterOpener describes a constructor that creates or reopens a log file.
+type fileWriterOpener struct {
+	name string
+	open func(path string) (io.Closer, error)
+}
+
+// fileWriterOpeners lists every constructor that goes through openLogFile, so the
+// permission and symbolic link tests cover all creation paths.
+func fileWriterOpeners() []fileWriterOpener {
+	return []fileWriterOpener{
+		{"NewFileWriter", func(path string) (io.Closer, error) { return NewFileWriter(path) }},
+		{"NewBufferedFileWriter", func(path string) (io.Closer, error) { return NewBufferedFileWriter(path) }},
+		{"NewConcurrentFileWriter", func(path string) (io.Closer, error) { return NewConcurrentFileWriter(path) }},
+		{"NewRotatingFileWriter", func(path string) (io.Closer, error) { return NewRotatingFileWriter(path, 1024, 2) }},
+	}
+}
+
+func skipUnlessFileWriterSupported(t *testing.T) {
+	t.Helper()
+	if !fileWriterSupported {
+		t.Skip("file writers are not supported on this platform")
+	}
+}
+
+func skipUnlessUnixMode(t *testing.T) {
+	t.Helper()
+	skipUnlessFileWriterSupported(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not report Unix permission bits")
+	}
+}
+
+func TestFileWriterCreatesPrivateFiles(t *testing.T) {
+	skipUnlessUnixMode(t)
+
+	for _, opener := range fileWriterOpeners() {
+		t.Run(opener.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.log")
+			w, err := opener.open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+
+			stat, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := stat.Mode().Perm(); got&0077 != 0 {
+				t.Errorf("%s created a file with mode %o, expected no group or other permission bits", opener.name, got)
+			}
+		})
+	}
+}
+
+func TestTimedRotatingFileWriterCreatesPrivateFile(t *testing.T) {
+	skipUnlessUnixMode(t)
+
+	pathPrefix := filepath.Join(t.TempDir(), "test")
+	setNowFunc(func() time.Time { return time.Date(2018, 11, 19, 16, 12, 34, 56, time.Local) })
+	defer setNowFunc(time.Now)
+
+	w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByDate, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	stat, err := os.Stat(pathPrefix + "-20181119.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stat.Mode().Perm(); got&0077 != 0 {
+		t.Errorf("timed rotating file mode is %o, expected no group or other permission bits", got)
+	}
+}
+
+func TestRotatingFileWriterRotationCreatesPrivateFile(t *testing.T) {
+	skipUnlessUnixMode(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	w, err := NewRotatingFileWriter(path, 10, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+
+	// Reaching maxSize rotates synchronously, so the reopen already happened.
+	if _, err := w.Write([]byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, p := range []string{path, path + ".1"} {
+		stat, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := stat.Mode().Perm(); got&0077 != 0 {
+			t.Errorf("%s has mode %o, expected no group or other permission bits", p, got)
+		}
+	}
+}
+
+func TestFileWriterKeepsExistingFileModeAndContent(t *testing.T) {
+	skipUnlessUnixMode(t)
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := os.WriteFile(path, []byte("pre"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := NewFileWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("post")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stat.Mode().Perm(); got != 0644 {
+		t.Errorf("existing file mode changed to %o, expected 644", got)
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "prepost" {
+		t.Errorf("file content is %q, expected %q", content, "prepost")
+	}
+}
+
+func TestFileWriterRejectsSymlinkTarget(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.log")
+	if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, opener := range fileWriterOpeners() {
+		t.Run(opener.name, func(t *testing.T) {
+			link := filepath.Join(dir, "link"+strconv.Itoa(i)+".log")
+			if err := os.Symlink(target, link); err != nil {
+				t.Skipf("symbolic links are not available: %v", err)
+			}
+
+			w, err := opener.open(link)
+			if err == nil {
+				w.Close()
+				t.Fatalf("%s opened a symbolic link", opener.name)
+			}
+
+			content, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(content) != "keep" {
+				t.Errorf("link target content is %q, expected %q", content, "keep")
+			}
+			stat, err := os.Lstat(link)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stat.Mode()&os.ModeSymlink == 0 {
+				t.Error("the symbolic link was replaced by a regular file")
+			}
+		})
+	}
+}
+
+func TestFileWriterRejectsDanglingSymlink(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	dir := t.TempDir()
+
+	for i, opener := range fileWriterOpeners() {
+		t.Run(opener.name, func(t *testing.T) {
+			missing := filepath.Join(dir, "missing"+strconv.Itoa(i)+".log")
+			link := filepath.Join(dir, "dangling"+strconv.Itoa(i)+".log")
+			if err := os.Symlink(missing, link); err != nil {
+				t.Skipf("symbolic links are not available: %v", err)
+			}
+
+			w, err := opener.open(link)
+			if err == nil {
+				w.Close()
+				t.Fatalf("%s created a file through a dangling symbolic link", opener.name)
+			}
+			if _, err := os.Stat(missing); !os.IsNotExist(err) {
+				t.Errorf("link target was created, stat error is %v", err)
+			}
+		})
+	}
+}
+
+func TestTimedRotatingFileWriterRejectsSymlinkTarget(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	dir := t.TempDir()
+	pathPrefix := filepath.Join(dir, "test")
+	setNowFunc(func() time.Time { return time.Date(2018, 11, 19, 16, 12, 34, 56, time.Local) })
+	defer setNowFunc(time.Now)
+
+	victim := filepath.Join(dir, "victim.log")
+	if err := os.WriteFile(victim, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, pathPrefix+"-20181119.log"); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+
+	if w, err := NewTimedRotatingFileWriter(pathPrefix, RotateByDate, 2); err == nil {
+		w.Close()
+		t.Fatal("NewTimedRotatingFileWriter opened a symbolic link")
+	}
+
+	content, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "keep" {
+		t.Errorf("link target content is %q, expected %q", content, "keep")
+	}
+}
+
+// TestFileWriterLongPath opens a log file through a path longer than the default
+// 260 character Windows limit, which only works when the open converts the path
+// to the extended-length (\\?\-prefixed) form.
+func TestFileWriterLongPath(t *testing.T) {
+	skipUnlessFileWriterSupported(t)
+
+	dir := t.TempDir()
+	component := strings.Repeat("d", 40)
+	for i := 0; i < 6; i++ {
+		dir = filepath.Join(dir, component)
+	}
+	if len(dir) < 248 {
+		t.Fatalf("test directory is only %d bytes long, expected more than 248", len(dir))
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	path := filepath.Join(dir, "long.log")
+	w, err := NewBufferedFileWriter(path)
+	if err != nil {
+		t.Fatalf("opening a %d-byte path failed: %v", len(path), err)
+	}
+	if _, err := w.Write([]byte("long path\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "long path\n" {
+		t.Errorf("file content is %q, expected %q", content, "long path\n")
 	}
 }
