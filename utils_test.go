@@ -141,7 +141,13 @@ func TestWriteUintToBuf(t *testing.T) {
 		{12345678, "12345678"},
 		{123456789, "123456789"},
 		{1234567890, "1234567890"},
-		{2<<31 - 1, "4294967295"},
+	}
+	if strconv.IntSize == 64 {
+		v := int64(1)<<32 - 1
+		tests = append(tests, struct {
+			input  int
+			expect string
+		}{int(v), "4294967295"})
 	}
 	maxInt := int(^uint(0) >> 1)
 	tests = append(tests, struct {
