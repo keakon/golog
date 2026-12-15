@@ -2289,8 +2289,8 @@ func TestConcurrentFileWriterLazyBuffersAndCloseRelease(t *testing.T) {
 		t.Fatalf("shard count is %d, expected GOMAXPROCS %d", w.cpuCount, runtime.GOMAXPROCS(0))
 	}
 	// A 1 KiB buffer split across shards floors at minShardBufferSize.
-	if w.shardBufferSize != minShardBufferSize {
-		t.Fatalf("shard buffer size is %d, expected floor %d", w.shardBufferSize, minShardBufferSize)
+	if w.shardLimit != minShardBufferSize {
+		t.Fatalf("shard limit is %d, expected floor %d", w.shardLimit, minShardBufferSize)
 	}
 	for i, buffer := range w.buffers {
 		if buffer != nil {
@@ -2305,6 +2305,10 @@ func TestConcurrentFileWriterLazyBuffersAndCloseRelease(t *testing.T) {
 	for _, buffer := range w.buffers {
 		if buffer != nil {
 			allocated++
+			// The shard budget is the initial capacity, so it is never grown.
+			if buffer.Cap() != w.shardLimit {
+				t.Errorf("shard buffer capacity is %d, expected the shard limit %d", buffer.Cap(), w.shardLimit)
+			}
 		}
 	}
 	if allocated == 0 {
@@ -2314,11 +2318,34 @@ func TestConcurrentFileWriterLazyBuffersAndCloseRelease(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if w.buffers != nil {
-		t.Fatal("Close should release shard buffers")
-	}
+	requireShardsReleased(t, w)
 	if w.buffer != nil {
 		t.Fatal("Close should release the aggregate buffer")
+	}
+
+	// A late Write must not allocate a buffer again.
+	if _, err := w.Write([]byte("late")); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Write after Close returned %v, expected %v", err, os.ErrClosed)
+	}
+	requireShardsReleased(t, w)
+}
+
+// requireShardsReleased checks that a closed writer dropped every shard
+// buffer. The lock and slot slices stay allocated, because a Write that started
+// before Close may still index them; it then finds closing set.
+func requireShardsReleased(t *testing.T, w *ConcurrentFileWriter) {
+	t.Helper()
+
+	if len(w.locks) != w.cpuCount || len(w.buffers) != w.cpuCount {
+		t.Fatalf("Close dropped the shard slices: %d locks and %d slots, expected %d", len(w.locks), len(w.buffers), w.cpuCount)
+	}
+	for shard := range w.buffers {
+		w.locks[shard].Lock()
+		buffer := w.buffers[shard]
+		w.locks[shard].Unlock()
+		if buffer != nil {
+			t.Fatalf("shard %d still holds a buffer of %d bytes after Close", shard, buffer.Cap())
+		}
 	}
 }
 
@@ -2382,10 +2409,10 @@ func TestConcurrentFileWriterShardBufferScaling(t *testing.T) {
 	if w.cpuCount != 4 {
 		t.Fatalf("shard count is %d, expected 4", w.cpuCount)
 	}
-	// The buffer budget is split across shards, so the total preallocated memory
+	// The buffer budget is split across shards, so the total queued memory
 	// stays ~bufferSize regardless of core count instead of bufferSize per shard.
-	if want := uint32(bufferSize) / 4; w.shardBufferSize != want {
-		t.Fatalf("shard buffer size is %d, expected %d", w.shardBufferSize, want)
+	if want := bufferSize / 4; w.shardLimit != want {
+		t.Fatalf("shard limit is %d, expected %d", w.shardLimit, want)
 	}
 }
 
@@ -2625,86 +2652,168 @@ func TestTimedRotatingFileWriterRejectsSymlinkTarget(t *testing.T) {
 	}
 }
 
-func TestConcurrentFileWriterQueueLimit(t *testing.T) {
-	const limit = 4096
+// fillShards fills every shard buffer up to the shard limit with c and
+// returns the bytes in shard order, which is the order a drain writes them in.
+// A test cannot choose the P its goroutines run on, so this stands in for
+// writes from every P; afterwards any queued Write has to take the slow path.
+// The caller must keep drains away, by holding the drain right or by using a
+// controlled writer.
+func fillShards(w *ConcurrentFileWriter, c byte) []byte {
+	var filled []byte
+	for shard := range w.locks {
+		w.locks[shard].Lock()
+		buffer := w.buffers[shard]
+		if buffer == nil {
+			buffer = bytes.NewBuffer(make([]byte, 0, w.shardLimit))
+			w.buffers[shard] = buffer
+		}
+		buffer.Write(bytes.Repeat([]byte{c}, w.shardLimit-buffer.Len()))
+		filled = append(filled, buffer.Bytes()...)
+		w.locks[shard].Unlock()
+	}
+	return filled
+}
+
+// shardBytes returns the number of bytes queued in the shard buffers. Without
+// the drain right held the result is only a snapshot.
+func shardBytes(w *ConcurrentFileWriter) int {
+	total := 0
+	for shard := range w.locks {
+		w.locks[shard].Lock()
+		if buffer := w.buffers[shard]; buffer != nil {
+			total += buffer.Len()
+		}
+		w.locks[shard].Unlock()
+	}
+	return total
+}
+
+// heldDrain takes the drain right and returns an idempotent release, so every
+// exit path of a test returns the right exactly once.
+func heldDrain(w *ConcurrentFileWriter) (release func()) {
+	w.acquireDrain()
+	var once sync.Once
+	return func() { once.Do(w.releaseDrain) }
+}
+
+// signalOnce returns a drain wait hook that closes the returned channel the
+// first time a write is about to wait for the drain right.
+func signalOnce() (hook func(), reached <-chan struct{}) {
+	ch := make(chan struct{})
+	var once sync.Once
+	return func() { once.Do(func() { close(ch) }) }, ch
+}
+
+func requireReached(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not happen", what)
+	}
+}
+
+func requireFileContent(t *testing.T, path string, expected []byte, when string) {
+	t.Helper()
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(content, expected) {
+		t.Fatalf("%s: file holds %d bytes, expected %d", when, len(content), len(expected))
+	}
+}
+
+// TestConcurrentFileWriterShardLimit checks the per-shard budget on a single
+// shard: records are queued up to exactly the shard limit, and the next byte
+// waits for the drain right instead of growing the buffer. Once it gets the
+// right, it drains the full shard before queueing its own record.
+func TestConcurrentFileWriterShardLimit(t *testing.T) {
+	old := runtime.GOMAXPROCS(1) // one shard, so every Write uses the same buffer
+	defer runtime.GOMAXPROCS(old)
 
 	path := filepath.Join(t.TempDir(), "test.log")
-	w, err := NewConcurrentFileWriter(path, BufferSize(limit))
-	requireFileWriter(t, err)
-	if w.queueLimit != limit {
-		t.Fatalf("queue limit is %d, expected the configured buffer size %d", w.queueLimit, limit)
+	w := newControlledConcurrentFileWriter(t, path, 1024)
+	defer w.Close()
+	if w.cpuCount != 1 {
+		t.Fatalf("writer has %d shards, expected 1", w.cpuCount)
 	}
+	limit := w.shardLimit
 
-	// Hold the drain so the queue state below is deterministic. Writes in this
-	// block must fit in the budget: a full queue would wait for this same lock.
-	w.acquireDrain()
+	hook, reachedWait := signalOnce()
+	w.drainWaitHook = hook
+	release := heldDrain(w)
+	defer release()
 
 	payload := bytes.Repeat([]byte("a"), limit/4)
 	for i := 0; i < 4; i++ {
 		if _, err := w.Write(payload); err != nil {
-			w.releaseDrain()
 			t.Fatalf("Write %d failed: %v", i, err)
 		}
 	}
-
-	w.queueMu.Lock()
-	queued := w.queuedBytes
-	w.queueMu.Unlock()
-	if queued != limit {
-		w.releaseDrain()
-		t.Fatalf("queued bytes are %d, expected the full budget %d", queued, limit)
+	select {
+	case <-reachedWait:
+		t.Fatal("a Write that fits in the shard waited for the drain right")
+	default:
+	}
+	if queued := shardBytes(w); queued != limit {
+		t.Fatalf("shard holds %d bytes, expected the full limit %d", queued, limit)
 	}
 
-	blocked := make(chan error, 1)
+	blocked := make(chan writeResult, 1)
 	go func() {
-		_, err := w.Write([]byte("!"))
-		blocked <- err
+		n, err := w.Write([]byte("!"))
+		blocked <- writeResult{n: n, err: err}
 	}()
-
+	requireReached(t, reachedWait, "the Write past the shard limit waiting for the drain right")
 	select {
-	case err := <-blocked:
-		w.releaseDrain()
-		t.Fatalf("Write returned %v while the queue budget was exhausted", err)
-	case <-time.After(flushDuration / 2):
+	case result := <-blocked:
+		t.Fatalf("Write returned (%d, %v) while the shard was full and the drain right was held", result.n, result.err)
+	default:
+	}
+	if queued := shardBytes(w); queued != limit {
+		t.Fatalf("shard holds %d bytes while the Write waits, expected %d", queued, limit)
 	}
 
-	w.releaseDrain()
-
+	release()
 	select {
-	case err := <-blocked:
-		if err != nil {
-			t.Fatalf("blocked Write failed: %v", err)
+	case result := <-blocked:
+		if result.n != 1 || result.err != nil {
+			t.Fatalf("blocked Write returned (%d, %v), expected (1, nil)", result.n, result.err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("blocked Write did not complete after the queue was drained")
+		t.Fatal("blocked Write did not complete after the drain right was returned")
+	}
+
+	// The waiter drained the full shard, then queued its own byte.
+	full := bytes.Repeat(payload, 4)
+	requireFileContent(t, path, full, "after the slow path")
+	if queued := shardBytes(w); queued != 1 {
+		t.Fatalf("shard holds %d bytes after the slow path, expected 1", queued)
 	}
 
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	stat, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stat.Size() != limit+1 {
-		t.Errorf("file holds %d bytes, expected %d", stat.Size(), limit+1)
-	}
+	requireFileContent(t, path, append(full, '!'), "after Close")
 }
 
 func TestConcurrentFileWriterLargeWrite(t *testing.T) {
-	const limit = 1024
-
 	path := filepath.Join(t.TempDir(), "test.log")
-	w, err := NewConcurrentFileWriter(path, BufferSize(limit))
-	requireFileWriter(t, err)
+	w := newControlledConcurrentFileWriter(t, path, 1024)
 	defer w.Close()
+	limit := w.shardLimit
 
-	queued := bytes.Repeat([]byte("q"), limit/2)
+	// A record of exactly the shard limit is still queued.
+	queued := bytes.Repeat([]byte("q"), limit)
 	if _, err := w.Write(queued); err != nil {
 		t.Fatalf("queued Write failed: %v", err)
 	}
+	requireFileContent(t, path, nil, "after a record of exactly the shard limit")
 
-	large := bytes.Repeat([]byte("L"), limit*4)
+	large := bytes.Repeat([]byte("L"), limit+1)
 	n, err := w.Write(large)
 	if err != nil {
 		t.Fatalf("large Write failed: %v", err)
@@ -2713,51 +2822,73 @@ func TestConcurrentFileWriterLargeWrite(t *testing.T) {
 		t.Fatalf("large Write wrote %d bytes, expected %d", n, len(large))
 	}
 
-	// A record larger than the budget bypasses the queue: the pending records
-	// are drained before it, and it is written synchronously, so a successful
-	// return means the file already holds everything written before it.
+	// A record larger than the shard limit bypasses the shards: the pending
+	// records are drained before it, and it is written synchronously, so a
+	// successful return means the file already holds everything written
+	// before it.
 	expected := append(append([]byte{}, queued...), large...)
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(content, expected) {
-		t.Fatalf("file holds %d bytes, expected %d queued bytes followed by the %d-byte record", len(content), len(queued), len(large))
-	}
+	requireFileContent(t, path, expected, "after the large Write")
 
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if content, err = os.ReadFile(path); err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(content, expected) {
-		t.Errorf("file holds %d bytes after Close, expected %d", len(content), len(expected))
-	}
+	requireFileContent(t, path, expected, "after Close")
 }
 
-// TestConcurrentFileWriterQueueLimitUnderLoad checks the queue budget while
-// writers contend for it. With the drain right and every shard lock held, the
-// shard buffers never hold more bytes than were admitted, and the admitted bytes
-// never exceed the configured buffer size.
+// TestConcurrentFileWriterQueueLimitUnderLoad checks the per-shard budget
+// while writers contend for it. With the drain right and every shard lock
+// held, no shard buffer holds or has allocated more than the shard limit, so
+// the queued bytes never exceed shards × shard limit.
 func TestConcurrentFileWriterQueueLimitUnderLoad(t *testing.T) {
 	const (
-		limit      = 1024
 		goroutines = 8
 		writes     = 400
 	)
 
 	path := filepath.Join(t.TempDir(), "test.log")
-	w, err := NewConcurrentFileWriter(path, BufferSize(limit))
+	// BufferSize ignores values below 1024, and a 1 KiB budget floors every
+	// shard at minShardBufferSize.
+	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
 	requireFileWriter(t, err)
-	if w.queueLimit != limit {
-		t.Fatalf("queue limit is %d, expected %d", w.queueLimit, limit)
+	if w.shardLimit != minShardBufferSize {
+		t.Fatalf("shard limit is %d, expected %d", w.shardLimit, minShardBufferSize)
 	}
+	limit := w.shardLimit
 
 	// Set before any Write starts, so the hook is never read concurrently with
 	// this assignment.
 	var waits atomic.Int64
 	w.drainWaitHook = func() { waits.Add(1) }
+
+	// check freezes the shards and returns an error message when the budget
+	// was exceeded.
+	check := func() string {
+		w.acquireDrain()
+		for i := range w.locks {
+			w.locks[i].Lock()
+		}
+		defer func() {
+			for i := range w.locks {
+				w.locks[i].Unlock()
+			}
+			w.releaseDrain()
+		}()
+
+		total := 0
+		for shard, buffer := range w.buffers {
+			if buffer == nil {
+				continue
+			}
+			if buffer.Len() > limit || buffer.Cap() > limit {
+				return fmt.Sprintf("shard %d holds %d bytes with capacity %d, expected both <= %d", shard, buffer.Len(), buffer.Cap(), limit)
+			}
+			total += buffer.Len()
+		}
+		if total > w.cpuCount*limit {
+			return fmt.Sprintf("shards hold %d bytes, expected <= %d", total, w.cpuCount*limit)
+		}
+		return ""
+	}
 
 	stop := make(chan struct{})
 	checked := make(chan int, 1)
@@ -2770,31 +2901,9 @@ func TestConcurrentFileWriterQueueLimitUnderLoad(t *testing.T) {
 				return
 			default:
 			}
-
-			// Holding the drain right keeps a drain from sitting between moving
-			// shard bytes out and returning their budget; holding every shard
-			// lock freezes the shard contents.
-			w.acquireDrain()
-			for i := range w.locks {
-				w.locks[i].Lock()
-			}
-			shardBytes := 0
-			for _, buffer := range w.buffers {
-				if buffer != nil {
-					shardBytes += buffer.Len()
-				}
-			}
-			w.queueMu.Lock()
-			queued := w.queuedBytes
-			w.queueMu.Unlock()
-			for i := range w.locks {
-				w.locks[i].Unlock()
-			}
-			w.releaseDrain()
-
 			checks++
-			if shardBytes > queued || queued > limit {
-				t.Errorf("check %d: shard buffers hold %d bytes and %d bytes are admitted; expected shard bytes <= admitted <= %d", checks, shardBytes, queued, limit)
+			if msg := check(); msg != "" {
+				t.Errorf("check %d: %s", checks, msg)
 				return
 			}
 			runtime.Gosched()
@@ -2808,8 +2917,8 @@ func TestConcurrentFileWriterQueueLimitUnderLoad(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			for j := 0; j < writes; j++ {
-				// Vary the record size so admissions do not line up with the
-				// budget.
+				// Vary the record size so records do not line up with the
+				// shard limit.
 				line := fmt.Sprintf("g%02d-w%04d-%s", id, j, strings.Repeat("x", j%97))
 				record := line + "\n"
 				n, err := w.Write([]byte(record))
@@ -2828,15 +2937,18 @@ func TestConcurrentFileWriterQueueLimitUnderLoad(t *testing.T) {
 	wg.Wait()
 	close(stop)
 	checks := <-checked
+	if msg := check(); msg != "" {
+		t.Errorf("final check: %s", msg)
+	}
 
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
 	}
 	if checks == 0 {
-		t.Fatal("the queue budget was never checked while writers were running")
+		t.Fatal("the shard budget was never checked while writers were running")
 	}
 	if waits.Load() == 0 {
-		t.Fatal("no Write waited for queue room, so the budget was never contended")
+		t.Fatal("no Write waited for the drain right, so the shard budget was never contended")
 	}
 
 	var expected []string
@@ -2851,31 +2963,28 @@ func TestConcurrentFileWriterQueueLimitUnderLoad(t *testing.T) {
 }
 
 // TestConcurrentFileWriterDirectWriteOrderUnderLoad checks the order that a
-// record larger than the queue budget guarantees to its own goroutine while
-// other goroutines keep the queue busy: everything the goroutine wrote before
+// record larger than the shard limit guarantees to its own goroutine while
+// other goroutines keep the shards busy: everything the goroutine wrote before
 // that record is in the file before it, and everything it wrote afterwards
 // follows it. Queued records of one goroutine can still be reordered among
 // themselves when the goroutine moves to another P, so only the direct records
 // are used as fences.
 func TestConcurrentFileWriterDirectWriteOrderUnderLoad(t *testing.T) {
 	const (
-		limit       = 1024 // the smallest buffer size BufferSize accepts
 		goroutines  = 6
 		writes      = 300
 		directEvery = 25
 	)
 
 	path := filepath.Join(t.TempDir(), "test.log")
-	w, err := NewConcurrentFileWriter(path, BufferSize(limit))
+	w, err := NewConcurrentFileWriter(path, BufferSize(1024)) // the smallest buffer size BufferSize accepts
 	requireFileWriter(t, err)
-	if w.queueLimit != limit {
-		t.Fatalf("queue limit is %d, expected %d", w.queueLimit, limit)
-	}
+	limit := w.shardLimit
 
 	lineFor := func(id, j int) string {
 		line := fmt.Sprintf("g%02d-w%04d", id, j)
 		if j%directEvery == directEvery-1 {
-			// Longer than the whole budget, so Write takes the direct path.
+			// Longer than the shard limit, so Write takes the direct path.
 			line += "-" + strings.Repeat("L", limit)
 		}
 		return line
@@ -3026,82 +3135,69 @@ func TestConcurrentFileWriterCloseCoversSuccessfulWrites(t *testing.T) {
 		t.Errorf("file holds %d bytes, but %d bytes were acknowledged", len(content), expectedBytes)
 	}
 	requireLinesExactlyOnce(t, string(content), expected)
-
-	w.queueMu.Lock()
-	queued := w.queuedBytes
-	w.queueMu.Unlock()
-	if queued != 0 {
-		t.Errorf("%d bytes are still queued after Close", queued)
-	}
+	requireShardsReleased(t, w)
 }
 
-func TestConcurrentFileWriterCloseWakesBlockedWriters(t *testing.T) {
-	const limit = 1024
+// gateWriter blocks its first Write until release is closed, so a test can
+// hold a drain in the middle of its I/O.
+type gateWriter struct {
+	w       io.Writer
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
 
+func (g *gateWriter) Write(p []byte) (int, error) {
+	g.once.Do(func() {
+		close(g.entered)
+		<-g.release
+	})
+	return g.w.Write(p)
+}
+
+// TestConcurrentFileWriterCloseDuringSlowPathDrain races Close with a Write
+// that is in the middle of its slow-path drain. Close starts before that drain
+// finishes, so the retry that follows the drain must observe closing and
+// return os.ErrClosed instead of queueing a record that the final drain could
+// miss. The drained bytes reach the file exactly once.
+func TestConcurrentFileWriterCloseDuringSlowPathDrain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
+	w := newControlledConcurrentFileWriter(t, path, 1024)
+	accepted := fillShards(w, 'a')
+	// Each shard holds more than the aggregate buffer, so bufio hands it to
+	// the gate directly.
+	gate := &gateWriter{w: w.file, entered: make(chan struct{}), release: make(chan struct{})}
+	w.buffer = bufio.NewWriterSize(gate, 1024)
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(gate.release) }) }
+	defer releaseGate()
 
-	// Fill the budget while holding the only drain right, so the next Write has
-	// to wait for it. Every exit path returns the right.
-	accepted := bytes.Repeat([]byte("a"), limit)
-	w.acquireDrain()
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			w.releaseDrain()
-		}
-	}
-	defer release()
-
-	if _, err := w.Write(accepted); err != nil {
-		t.Fatal(err)
-	}
-
-	reachedWait := make(chan struct{})
-	w.drainWaitHook = func() { close(reachedWait) }
 	blocked := make(chan writeResult, 1)
 	go func() {
-		n, err := w.Write([]byte("blocked"))
+		n, err := w.Write([]byte("slow\n"))
 		blocked <- writeResult{n: n, err: err}
 	}()
-
-	select {
-	case <-reachedWait:
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocked Write did not reach the drain wait")
-	}
-
-	// The queue is full and the drain right is held, so the write cannot be
-	// admitted.
-	w.queueMu.Lock()
-	queued, admitted := w.queuedBytes, w.admitted.Load()
-	w.queueMu.Unlock()
-	if queued != limit || admitted != 0 {
-		t.Fatalf("queue holds %d bytes with %d admitted writes, expected %d bytes and no admission", queued, admitted, limit)
-	}
-	select {
-	case result := <-blocked:
-		t.Fatalf("blocked Write returned (%d, %v) while the drain right was held", result.n, result.err)
-	default:
-	}
+	requireReached(t, gate.entered, "the slow-path drain")
 
 	closed := make(chan error, 1)
 	go func() { closed <- w.Close() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !w.closing.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		runtime.Gosched()
+	}
+	releaseGate()
 
-	// Close must wake the write without taking the drain right: the write is
-	// not admitted, so it must not wait for the slow I/O of the current holder.
 	select {
 	case result := <-blocked:
 		if result.n != 0 || !errors.Is(result.err, os.ErrClosed) {
-			t.Fatalf("blocked Write returned (%d, %v), expected (0, %v)", result.n, result.err, os.ErrClosed)
+			t.Fatalf("slow-path Write returned (%d, %v) after Close started, expected (0, %v)", result.n, result.err, os.ErrClosed)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("blocked Write was not woken by Close while the drain right was held")
+		t.Fatal("slow-path Write did not complete")
 	}
-
-	release()
-
 	select {
 	case err := <-closed:
 		if err != nil {
@@ -3110,32 +3206,237 @@ func TestConcurrentFileWriterCloseWakesBlockedWriters(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Close did not complete")
 	}
+	requireFileContent(t, path, accepted, "after Close")
+}
 
-	content, err := os.ReadFile(path)
-	if err != nil {
+// TestConcurrentFileWriterCloseRacesSlowPathWriters stops the flush timer, so
+// every drain is run by a Write on its slow path or by a direct write, and
+// races Close with those writers. Whatever the interleaving, the file holds
+// every acknowledged record exactly once and nothing else.
+func TestConcurrentFileWriterCloseRacesSlowPathWriters(t *testing.T) {
+	const (
+		iterations  = 30
+		goroutines  = 4
+		writes      = 3000
+		directEvery = 500
+	)
+
+	var waits atomic.Int64
+	dir := t.TempDir()
+	for iter := 0; iter < iterations; iter++ {
+		path := filepath.Join(dir, fmt.Sprintf("test-%d.log", iter))
+		w := newControlledConcurrentFileWriter(t, path, 1024)
+		var iterWaits atomic.Int64
+		w.drainWaitHook = func() {
+			iterWaits.Add(1)
+			waits.Add(1)
+		}
+		direct := strings.Repeat("L", w.shardLimit)
+
+		acknowledged := make([][]string, goroutines)
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for i := 0; i < goroutines; i++ {
+			go func(id int) {
+				defer wg.Done()
+				for j := 0; j < writes; j++ {
+					line := fmt.Sprintf("i%02d-g%02d-w%04d", iter, id, j)
+					if j%directEvery == directEvery-1 {
+						line += "-" + direct
+					}
+					record := line + "\n"
+					n, err := w.Write([]byte(record))
+					if err != nil {
+						if !errors.Is(err, os.ErrClosed) {
+							t.Errorf("Write failed: %v", err)
+						}
+						return
+					}
+					if n != len(record) {
+						t.Errorf("Write returned %d bytes, expected %d", n, len(record))
+						return
+					}
+					acknowledged[id] = append(acknowledged[id], line)
+				}
+			}(i)
+		}
+
+		// The writers queue far more than every shard can hold, so they reach
+		// the slow path; close once some of them have, while others are still
+		// draining or waiting.
+		deadline := time.Now().Add(5 * time.Second)
+		for iterWaits.Load() < int64(1+iter%3) {
+			if time.Now().After(deadline) {
+				t.Fatalf("iteration %d: no Write reached the slow path", iter)
+			}
+			runtime.Gosched()
+		}
+		time.Sleep(time.Duration(iter%4) * 100 * time.Microsecond)
+		if err := w.Close(); err != nil {
+			t.Fatalf("iteration %d: Close failed: %v", iter, err)
+		}
+		wg.Wait()
+
+		var expected []string
+		expectedBytes := 0
+		for _, sequence := range acknowledged {
+			for _, line := range sequence {
+				expected = append(expected, line)
+				expectedBytes += len(line) + 1
+			}
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(content) != expectedBytes {
+			t.Fatalf("iteration %d: file holds %d bytes, but %d bytes were acknowledged", iter, len(content), expectedBytes)
+		}
+		requireLinesExactlyOnce(t, string(content), expected)
+	}
+	if waits.Load() == 0 {
+		t.Fatal("no Write waited for the drain right, so Close never raced the slow path")
+	}
+}
+
+func TestConcurrentFileWriterWriteAfterClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.log")
+	w, err := NewConcurrentFileWriter(path, BufferSize(1024))
+	requireFileWriter(t, err)
+	if _, err := w.Write([]byte("before\n")); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(content, accepted) {
-		t.Errorf("file holds %d bytes, expected exactly the %d acknowledged bytes", len(content), len(accepted))
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	limit := w.shardLimit
+	for _, tc := range []struct {
+		name string
+		p    []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"one byte", []byte("x")},
+		{"shard limit", bytes.Repeat([]byte("q"), limit)},
+		{"large", bytes.Repeat([]byte("L"), limit+1)},
+		{"very large", bytes.Repeat([]byte("L"), 4*limit)},
+	} {
+		if n, err := w.Write(tc.p); n != 0 || !errors.Is(err, os.ErrClosed) {
+			t.Errorf("%s Write after Close returned (%d, %v), expected (0, %v)", tc.name, n, err, os.ErrClosed)
+		}
+	}
+	requireShardsReleased(t, w)
+	requireFileContent(t, path, []byte("before\n"), "after writes to a closed writer")
+	if err := w.Close(); err != nil {
+		t.Errorf("second Close returned %v, expected nil", err)
+	}
+}
+
+func TestConcurrentFileWriterCloseStopsFlushGoroutine(t *testing.T) {
+	before := runtime.NumGoroutine()
+
+	w, err := NewConcurrentFileWriter(filepath.Join(t.TempDir(), "test.log"), BufferSize(1024))
+	requireFileWriter(t, err)
+	if _, err := w.Write([]byte("test\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-w.stoppedChan:
+	default:
+		t.Fatal("Close returned before the flush goroutine stopped")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines are running after Close, expected at most %d", runtime.NumGoroutine(), before)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestConcurrentFileWriterCloseWakesBlockedWriters(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record func(w *ConcurrentFileWriter) []byte
+	}{
+		// A queued record that does not fit in its full shard.
+		{"queued", func(*ConcurrentFileWriter) []byte { return []byte("blocked") }},
+		// A record larger than the shard limit.
+		{"direct", func(w *ConcurrentFileWriter) []byte { return bytes.Repeat([]byte("D"), w.shardLimit+1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.log")
+			w := newControlledConcurrentFileWriter(t, path, 1024)
+
+			// Fill every shard while holding the only drain right, so the next
+			// Write has to wait for it.
+			release := heldDrain(w)
+			defer release()
+			accepted := fillShards(w, 'a')
+
+			hook, reachedWait := signalOnce()
+			w.drainWaitHook = hook
+			record := tc.record(w)
+			blocked := make(chan writeResult, 1)
+			go func() {
+				n, err := w.Write(record)
+				blocked <- writeResult{n: n, err: err}
+			}()
+			requireReached(t, reachedWait, "the blocked Write waiting for the drain right")
+
+			select {
+			case result := <-blocked:
+				t.Fatalf("blocked Write returned (%d, %v) while the drain right was held", result.n, result.err)
+			default:
+			}
+			if queued := shardBytes(w); queued != len(accepted) {
+				t.Fatalf("shards hold %d bytes while the Write waits, expected %d", queued, len(accepted))
+			}
+
+			closed := make(chan error, 1)
+			go func() { closed <- w.Close() }()
+
+			// Close must wake the write without taking the drain right, so the
+			// write does not wait for the slow I/O of the current holder.
+			select {
+			case result := <-blocked:
+				if result.n != 0 || !errors.Is(result.err, os.ErrClosed) {
+					t.Fatalf("blocked Write returned (%d, %v), expected (0, %v)", result.n, result.err, os.ErrClosed)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("blocked Write was not woken by Close while the drain right was held")
+			}
+
+			release()
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Fatalf("Close failed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close did not complete")
+			}
+			requireFileContent(t, path, accepted, "after Close")
+		})
 	}
 }
 
 // TestConcurrentFileWriterWaitersSkipRedundantDrain covers two 1-byte writes
-// that both wait for the drain right after the queue is full. The first waiter
-// drains the queued bytes and is admitted; the second one finds room left by
-// that admission and must not drain the queue again, which would flush a
-// record that its own Write only just accepted.
+// that both wait for the drain right after every shard is full. The first
+// waiter drains the shards and queues its byte; the second one finds room left
+// in its shard by that drain and must not drain again, which would flush a
+// record that the first Write only just accepted.
 func TestConcurrentFileWriterWaitersSkipRedundantDrain(t *testing.T) {
-	const limit = 1024
-
 	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
+	w := newControlledConcurrentFileWriter(t, path, 1024)
 	defer w.Close()
 
-	first := bytes.Repeat([]byte("a"), limit)
-	if _, err := w.Write(first); err != nil {
-		t.Fatal(err)
-	}
+	first := fillShards(w, 'a')
 
 	// The hook holds each waiter before it selects on the drain right, so the
 	// test can release them one at a time.
@@ -3178,57 +3479,39 @@ func TestConcurrentFileWriterWaitersSkipRedundantDrain(t *testing.T) {
 	wait("second")
 
 	// Only the first waiter may run: it takes the free drain right, drains the
-	// full queue and is admitted, while the second one is still held.
+	// full shards and queues its byte, while the second one is still held.
 	release <- struct{}{}
 	requireWrite("first")
 
-	// The drain flushed exactly the initial record; the first waiter's byte is
-	// still queued.
-	w.queueMu.Lock()
-	queued := w.queuedBytes
-	w.queueMu.Unlock()
-	if queued != 1 {
-		t.Fatalf("queue holds %d bytes after the first waiter, expected 1", queued)
+	// The drain flushed exactly the initial records; the first waiter's byte
+	// is still queued.
+	if queued := shardBytes(w); queued != 1 {
+		t.Fatalf("shards hold %d bytes after the first waiter, expected 1", queued)
+	}
+	requireFileContent(t, path, first, "after the first waiter")
+
+	release <- struct{}{}
+	requireWrite("second")
+
+	if queued := shardBytes(w); queued != 2 {
+		t.Fatalf("shards hold %d bytes after both waiters, expected 2", queued)
+	}
+	requireFileContent(t, path, first, "after the second waiter, which must not drain again")
+
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(content, first) {
-		t.Fatalf("file holds %d bytes before Close, expected the initial %d", len(content), len(first))
+	if len(content) != len(first)+2 {
+		t.Fatalf("file holds %d bytes after Close, expected %d", len(content), len(first)+2)
 	}
-
-	release <- struct{}{}
-	requireWrite("second")
-
-	w.queueMu.Lock()
-	queued = w.queuedBytes
-	w.queueMu.Unlock()
-	if queued != 2 {
-		t.Fatalf("queue holds %d bytes after both admissions, expected 2", queued)
+	if !bytes.Equal(content[:len(first)], first) {
+		t.Fatalf("the first %d bytes changed", len(first))
 	}
-	content, err = os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(content, first) {
-		t.Fatalf("the second waiter drained the queue: file holds %d bytes before Close, expected %d", len(content), len(first))
-	}
-
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	content, err = os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(content) != limit+2 {
-		t.Fatalf("file holds %d bytes after Close, expected %d", len(content), limit+2)
-	}
-	if !bytes.Equal(content[:limit], first) {
-		t.Fatalf("the first %d bytes changed: %q", limit, content[:limit])
-	}
-	tail := content[limit:]
+	tail := content[len(first):]
 	if !(tail[0] == 'b' && tail[1] == 'c') && !(tail[0] == 'c' && tail[1] == 'b') {
 		t.Fatalf("the last two bytes are %q, expected one %q and one %q", tail, "b", "c")
 	}
@@ -3261,20 +3544,13 @@ func newControlledConcurrentFileWriter(t *testing.T, path string, bufferSize uin
 }
 
 func TestConcurrentFileWriterDrainFailurePoisonsWrites(t *testing.T) {
-	const limit = 4096
-
-	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), limit)
+	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), 1024)
 	defer w.Close()
 
 	flushErr := errors.New("controlled aggregate flush failure")
-	w.acquireDrain()
-	payload := bytes.Repeat([]byte("a"), limit/4)
-	for i := 0; i < 4; i++ {
-		if _, err := w.Write(payload); err != nil {
-			w.releaseDrain()
-			t.Fatal(err)
-		}
-	}
+	release := heldDrain(w)
+	defer release()
+	fillShards(w, 'a')
 	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
 
 	overflow := make(chan error, 1)
@@ -3282,23 +3558,27 @@ func TestConcurrentFileWriterDrainFailurePoisonsWrites(t *testing.T) {
 		_, err := w.Write([]byte("!"))
 		overflow <- err
 	}()
-	w.releaseDrain()
+	release()
 
 	select {
 	case err := <-overflow:
 		if !errors.Is(err, flushErr) {
-			t.Fatalf("overflow admission returned %v, expected %v", err, flushErr)
+			t.Fatalf("overflowing Write returned %v, expected %v", err, flushErr)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("overflow admission did not complete")
+		t.Fatal("overflowing Write did not complete")
+	}
+	if !w.failed.Load() {
+		t.Fatal("the drain failure was not latched")
 	}
 
 	for _, tc := range []struct {
 		name string
 		p    []byte
 	}{
+		{"empty", nil},
 		{"small", []byte("small")},
-		{"large", bytes.Repeat([]byte("L"), limit+1)},
+		{"large", bytes.Repeat([]byte("L"), w.shardLimit+1)},
 	} {
 		n, err := w.Write(tc.p)
 		if n != 0 {
@@ -3309,8 +3589,19 @@ func TestConcurrentFileWriterDrainFailurePoisonsWrites(t *testing.T) {
 		}
 	}
 
+	// Concurrent Close calls all return the first result.
+	const closers = 8
+	results := make(chan error, closers)
+	for i := 0; i < closers; i++ {
+		go func() { results <- w.Close() }()
+	}
+	for i := 0; i < closers; i++ {
+		if err := <-results; !errors.Is(err, flushErr) {
+			t.Fatalf("Close returned %v, expected %v", err, flushErr)
+		}
+	}
 	if err := w.Close(); !errors.Is(err, flushErr) {
-		t.Fatalf("Close returned %v, expected %v", err, flushErr)
+		t.Fatalf("repeated Close returned %v, expected %v", err, flushErr)
 	}
 }
 
@@ -3319,7 +3610,7 @@ func TestConcurrentFileWriterDrainFailurePoisonsWrites(t *testing.T) {
 // error is reported once and the timer loop stops, and later Write and Close
 // calls still return the original error.
 func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
-	const limit = 1024
+	const bufferSize = 1024
 
 	flushErr := errors.New("controlled aggregate flush failure")
 
@@ -3328,7 +3619,7 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 	newWriter := func(t *testing.T) (*ConcurrentFileWriter, *captureWriter) {
 		t.Helper()
 
-		w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), limit)
+		w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), bufferSize)
 		capture := &captureWriter{}
 		internal := NewLoggerWithWriter(capture)
 		oldLogger := internalLogger
@@ -3343,13 +3634,12 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 	queue := func(t *testing.T, w *ConcurrentFileWriter, p []byte) {
 		t.Helper()
 
-		w.acquireDrain()
+		release := heldDrain(w)
+		defer release()
 		if _, err := w.Write(p); err != nil {
-			w.releaseDrain()
 			t.Fatal(err)
 		}
 		w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
-		w.releaseDrain()
 	}
 
 	// run starts one real timer loop and returns once it exits.
@@ -3389,7 +3679,7 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 	// buffer, so handing it over fails before any flush does.
 	t.Run("aggregate buffer", func(t *testing.T) {
 		w, capture := newWriter(t)
-		queue(t, w, bytes.Repeat([]byte("a"), limit/2))
+		queue(t, w, bytes.Repeat([]byte("a"), bufferSize/2))
 
 		run(t, w)
 		if got := strings.Count(capture.String(), flushErr.Error()); got != 1 {
@@ -3398,11 +3688,8 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 
 		// The failed handover keeps the accepted bytes in their shard buffer
 		// instead of dropping them.
-		w.queueMu.Lock()
-		queued := w.queuedBytes
-		w.queueMu.Unlock()
-		if queued != limit/2 {
-			t.Fatalf("queue holds %d bytes after the failed drain, expected the %d accepted bytes", queued, limit/2)
+		if queued := shardBytes(w); queued != bufferSize/2 {
+			t.Fatalf("shards hold %d bytes after the failed drain, expected the %d accepted bytes", queued, bufferSize/2)
 		}
 		requireOriginalError(t, w, capture, 1)
 	})
@@ -3420,14 +3707,16 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 		requireOriginalError(t, w, capture, 1)
 	})
 
-	// synchronous: an overflowing Write drains and returns the error to its
-	// caller, which reports it, so the timer must stay silent.
+	// synchronous: a Write that does not fit in its full shard drains and
+	// returns the error to its caller, which reports it, so the timer must
+	// stay silent.
 	t.Run("synchronous", func(t *testing.T) {
 		w, capture := newWriter(t)
-		queue(t, w, bytes.Repeat([]byte("a"), limit))
+		fillShards(w, 'a')
+		w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
 
 		if n, err := w.Write([]byte("!")); n != 0 || !errors.Is(err, flushErr) {
-			t.Fatalf("overflow Write returned (%d, %v), expected (0, %v)", n, err, flushErr)
+			t.Fatalf("overflowing Write returned (%d, %v), expected (0, %v)", n, err, flushErr)
 		}
 
 		run(t, w)
@@ -3439,25 +3728,19 @@ func TestConcurrentFileWriterScheduledDrainFailure(t *testing.T) {
 }
 
 func TestConcurrentFileWriterDirectWriteFailureDoesNotPoisonQueue(t *testing.T) {
-	const limit = 1024
-
-	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), limit)
+	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), 1024)
 	defer w.Close()
 
 	if err := w.file.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	large := bytes.Repeat([]byte("L"), limit+1)
+	large := bytes.Repeat([]byte("L"), w.shardLimit+1)
 	if n, err := w.Write(large); err == nil || n != 0 {
 		t.Fatalf("direct Write to a closed file returned (%d, %v), expected an error and 0 bytes", n, err)
 	}
-
-	w.queueMu.Lock()
-	drainErr := w.drainErr
-	w.queueMu.Unlock()
-	if drainErr != nil {
-		t.Fatalf("direct file.Write failure poisoned the queue: %v", drainErr)
+	if w.failed.Load() {
+		t.Fatalf("direct file.Write failure poisoned the queue: %v", w.drainErr)
 	}
 
 	small := []byte("small")
@@ -3472,45 +3755,25 @@ func TestConcurrentFileWriterDirectWriteFailureDoesNotPoisonQueue(t *testing.T) 
 }
 
 func TestConcurrentFileWriterClosePrecedesDrainFailure(t *testing.T) {
-	const limit = 1024
-
-	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), limit)
+	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), 1024)
 
 	flushErr := errors.New("controlled drain failure")
-	w.acquireDrain()
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			w.releaseDrain()
-		}
-	}
+	release := heldDrain(w)
 	defer release()
-
-	if _, err := w.Write(bytes.Repeat([]byte("a"), limit)); err != nil {
-		t.Fatal(err)
-	}
+	accepted := fillShards(w, 'a')
 	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
 
-	reachedWait := make(chan struct{})
-	w.drainWaitHook = func() { close(reachedWait) }
+	hook, reachedWait := signalOnce()
+	w.drainWaitHook = hook
 	blocked := make(chan writeResult, 1)
 	go func() {
 		n, err := w.Write([]byte("blocked"))
 		blocked <- writeResult{n: n, err: err}
 	}()
+	requireReached(t, reachedWait, "the blocked Write waiting for the drain right")
 
-	select {
-	case <-reachedWait:
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocked Write did not reach the drain wait")
-	}
-
-	w.queueMu.Lock()
-	queued, admitted := w.queuedBytes, w.admitted.Load()
-	w.queueMu.Unlock()
-	if queued != limit || admitted != 0 {
-		t.Fatalf("queue holds %d bytes with %d admitted writes, expected %d bytes and no admission", queued, admitted, limit)
+	if queued := shardBytes(w); queued != len(accepted) {
+		t.Fatalf("shards hold %d bytes while the Write waits, expected %d", queued, len(accepted))
 	}
 	select {
 	case result := <-blocked:
@@ -3521,8 +3784,9 @@ func TestConcurrentFileWriterClosePrecedesDrainFailure(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- w.Close() }()
 
-	// The waiting write is not admitted, so Close must report it closed before
-	// the held drain right is returned.
+	// The waiting write never got the drain right, so Close must report it
+	// closed before the held drain right is returned, and before the drain
+	// that fails.
 	select {
 	case result := <-blocked:
 		if result.n != 0 || !errors.Is(result.err, os.ErrClosed) {
@@ -3544,30 +3808,28 @@ func TestConcurrentFileWriterClosePrecedesDrainFailure(t *testing.T) {
 	}
 }
 
-func TestConcurrentFileWriterQueueArithmeticBoundary(t *testing.T) {
-	w := &ConcurrentFileWriter{}
+func TestConcurrentFileWriterShardRoomBoundary(t *testing.T) {
 	maxInt := int(^uint(0) >> 1)
-	w.queueLimit = maxInt
-	w.queuedBytes = maxInt - 1
-	if w.hasQueueRoom(2) {
-		t.Fatal("admission past the queue limit was accepted due to int overflow")
+	w := &ConcurrentFileWriter{shardLimit: maxInt}
+	if w.hasRoom(maxInt-1, 2) {
+		t.Fatal("a record past the shard limit was accepted due to int overflow")
 	}
 
-	w.queueLimit = 1024
-	w.queuedBytes = 1024
-	if !w.hasQueueRoom(0) {
-		t.Error("a zero-byte record did not fit in a full queue")
+	w.shardLimit = 4096
+	if !w.hasRoom(4096, 0) {
+		t.Error("a zero-byte record did not fit in a full shard")
 	}
-	if w.hasQueueRoom(1) {
-		t.Error("a byte fit in a full queue")
+	if w.hasRoom(4096, 1) {
+		t.Error("a byte fit in a full shard")
 	}
-
-	w.queuedBytes = 1023
-	if !w.hasQueueRoom(1) {
-		t.Error("the last byte did not fit in the queue")
+	if !w.hasRoom(4095, 1) {
+		t.Error("the last byte did not fit in the shard")
 	}
-	if w.hasQueueRoom(2) {
+	if w.hasRoom(4095, 2) {
 		t.Error("two bytes fit in a one-byte remainder")
+	}
+	if !w.hasRoom(0, 4096) {
+		t.Error("a record of exactly the shard limit did not fit in an empty shard")
 	}
 }
 
@@ -3598,40 +3860,23 @@ func TestNewConcurrentFileWriterRejectsBufferSizeOverflow(t *testing.T) {
 }
 
 func TestConcurrentFileWriterCloseErrorLoggedOnce(t *testing.T) {
-	const limit = 1024
-
-	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), limit)
+	w := newControlledConcurrentFileWriter(t, filepath.Join(t.TempDir(), "test.log"), 1024)
 	defer w.Close()
 
 	flushErr := errors.New("controlled close failure")
-	w.acquireDrain()
-	released := false
-	release := func() {
-		if !released {
-			released = true
-			w.releaseDrain()
-		}
-	}
+	release := heldDrain(w)
 	defer release()
-
-	if _, err := w.Write(bytes.Repeat([]byte("a"), limit)); err != nil {
-		t.Fatal(err)
-	}
+	fillShards(w, 'a')
 	w.buffer = bufio.NewWriterSize(&alwaysFailWriter{err: flushErr}, 16)
 
-	reachedWait := make(chan struct{})
-	w.drainWaitHook = func() { close(reachedWait) }
+	hook, reachedWait := signalOnce()
+	w.drainWaitHook = hook
 	overflow := make(chan writeResult, 1)
 	go func() {
 		n, err := w.Write([]byte("!"))
 		overflow <- writeResult{n: n, err: err}
 	}()
-
-	select {
-	case <-reachedWait:
-	case <-time.After(5 * time.Second):
-		t.Fatal("overflow Write did not reach the drain wait")
-	}
+	requireReached(t, reachedWait, "the overflowing Write waiting for the drain right")
 
 	h := NewHandler(InfoLevel, DefaultFormatter)
 	h.AddWriter(w)
@@ -3651,16 +3896,16 @@ func TestConcurrentFileWriterCloseErrorLoggedOnce(t *testing.T) {
 		close(closed)
 	}()
 
-	// The overflow Write is not admitted, so Handler.Close must wake it before
-	// the held drain right is returned, and must not log that closure as an
-	// error.
+	// The overflowing Write never got the drain right, so Handler.Close must
+	// wake it before the held drain right is returned, and must not log that
+	// closure as an error.
 	select {
 	case result := <-overflow:
 		if result.n != 0 || !errors.Is(result.err, os.ErrClosed) {
-			t.Fatalf("overflow Write returned (%d, %v), expected (0, %v)", result.n, result.err, os.ErrClosed)
+			t.Fatalf("overflowing Write returned (%d, %v), expected (0, %v)", result.n, result.err, os.ErrClosed)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("overflow Write was not woken by Handler.Close while the drain right was held")
+		t.Fatal("overflowing Write was not woken by Handler.Close while the drain right was held")
 	}
 
 	release()
@@ -3673,38 +3918,6 @@ func TestConcurrentFileWriterCloseErrorLoggedOnce(t *testing.T) {
 
 	if got := strings.Count(capture.String(), flushErr.Error()); got != 1 {
 		t.Fatalf("internal logger recorded the close error %d times, expected exactly once: %q", got, capture.String())
-	}
-}
-
-func TestConcurrentFileWriterReleasesGrownShardBuffers(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test.log")
-	w, err := NewConcurrentFileWriter(path, BufferSize(1024*1024))
-	requireFileWriter(t, err)
-	defer w.Close()
-
-	payload := bytes.Repeat([]byte("x"), 512*1024) // grows one shard past its nominal capacity
-	if _, err := w.Write(payload); err != nil {
-		t.Fatal(err)
-	}
-
-	w.acquireDrain()
-	_, err = w.drainLocked()
-	w.releaseDrain()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for shard := range w.buffers {
-		w.locks[shard].Lock()
-		capacity := -1
-		if buffer := w.buffers[shard]; buffer != nil {
-			capacity = buffer.Cap()
-		}
-		w.locks[shard].Unlock()
-
-		if capacity > int(w.shardBufferSize) {
-			t.Errorf("shard %d still holds %d bytes of capacity after a drain, nominal capacity is %d", shard, capacity, w.shardBufferSize)
-		}
 	}
 }
 
@@ -3756,411 +3969,11 @@ func TestConcurrentFileWriterLargeWriteFailureDoesNotRecurse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	large := strings.Repeat("x", 8*1024) // larger than the queue budget
-	l.Infof("%s", large)                 // reaches writeDirect and fails
+	large := strings.Repeat("x", 2*w.shardLimit) // larger than the per-shard budget
+	l.Infof("%s", large)                         // reaches writeDirect and fails
 
 	if _, err := w.Write([]byte(large)); err == nil {
 		t.Error("a large write to a closed file succeeded, expected an error")
-	}
-}
-
-// condUnlockObserver is a sync.Cond Locker that delegates to the writer's
-// queueMu and reports the Cond.Wait phases of the writers waiting on it.
-// Unlock is only called by Cond.Wait after it added the waiter to the cond's
-// notify list, so a value on registered means a later broadcast reaches that
-// waiter. Lock is only called by Cond.Wait reacquiring queueMu to return, so a
-// value on returned means the waiter actually resumed from the wait. awaitDrain
-// locks queueMu directly, so no other lock or unlock is observed. Both sends
-// are non-blocking: Lock runs while queueMu is held, so a test that stopped
-// reading must not stall the waiter, and callers size each channel for the
-// events they expect.
-type condUnlockObserver struct {
-	mu         *sync.Mutex
-	registered chan<- struct{}
-	returned   chan<- struct{}
-}
-
-func (o *condUnlockObserver) Lock() {
-	o.mu.Lock()
-	if o.returned != nil {
-		select {
-		case o.returned <- struct{}{}:
-		default:
-		}
-	}
-}
-
-func (o *condUnlockObserver) Unlock() {
-	o.mu.Unlock()
-	if o.registered != nil {
-		select {
-		case o.registered <- struct{}{}:
-		default:
-		}
-	}
-}
-
-// requireObserved receives n values from ch, failing the test if they do not
-// all arrive in time. Each value is one observed event, so a missing event is
-// reported as a timeout instead of blocking the test forever.
-func requireObserved(t *testing.T, ch <-chan struct{}, n int, what string) {
-	t.Helper()
-
-	for i := 0; i < n; i++ {
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("only %d of %d %s", i, n, what)
-		}
-	}
-}
-
-// stageShardBytes appends p to the current shard exactly like Write's shard
-// write, but stops before the progress notification. Tests use it to hold an
-// admitted writer between its shard write and the notification.
-func stageShardBytes(w *ConcurrentFileWriter, p []byte) {
-	proc := runtime_procPin()
-	runtime_procUnpin()
-	shard := proc % w.cpuCount
-
-	w.locks[shard].Lock()
-	buffer := w.buffers[shard]
-	if buffer == nil {
-		buffer = bytes.NewBuffer(make([]byte, 0, w.shardBufferSize))
-		w.buffers[shard] = buffer
-	}
-	buffer.Write(p)
-	w.locks[shard].Unlock()
-}
-
-// publishForTest mirrors Write's shard write followed by its progress
-// notification, for tests that publish bytes reserved by a paused admitted
-// write.
-func publishForTest(w *ConcurrentFileWriter, p []byte) {
-	stageShardBytes(w, p)
-	if len(p) > 0 {
-		w.signalQueueProgress()
-	}
-}
-
-// TestConcurrentFileWriterWaitsForQueuePublication covers a write that has
-// reserved all but one byte of the queue budget without publishing its bytes
-// yet. The waiting write needs both free bytes, so it must sleep until a real
-// Write publishes to a shard and wakes it. Close persists the staged bytes and
-// the resumed write.
-func TestConcurrentFileWriterWaitsForQueuePublication(t *testing.T) {
-	const limit = 1024
-
-	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
-	if err := w.admit(limit - 1); err != nil {
-		t.Fatal(err)
-	}
-	staged := bytes.Repeat([]byte("a"), limit-1)
-
-	parked := make(chan struct{}, 1)
-	w.queueCond = sync.NewCond(&condUnlockObserver{mu: &w.queueMu, registered: parked})
-
-	var finishOnce sync.Once
-	finishReserved := func() { finishOnce.Do(w.finishAdmitted) }
-	t.Cleanup(func() {
-		finishReserved()
-		w.Close()
-	})
-
-	var waitCalls atomic.Int32
-	w.drainWaitHook = func() { waitCalls.Add(1) }
-
-	result := make(chan writeResult, 1)
-	go func() {
-		n, err := w.Write([]byte("bb"))
-		result <- writeResult{n: n, err: err}
-	}()
-
-	select {
-	case <-parked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the waiter did not sleep for queue progress")
-	}
-	if got := waitCalls.Load(); got != 1 {
-		t.Fatalf("the waiter reached the drain wait %d times before sleeping, expected once", got)
-	}
-
-	// A zero-length record is admitted even when the budget is full, but it
-	// publishes no bytes. It must not notify the waiter, so compare the
-	// notification version before and after the call. The waiter is already in
-	// Cond.Wait, making the final wait count discriminating.
-	w.queueMu.Lock()
-	version := w.queueVersion
-	w.queueMu.Unlock()
-	if n, err := w.Write(nil); n != 0 || err != nil {
-		t.Fatalf("zero-length Write returned (%d, %v), expected (0, nil)", n, err)
-	}
-	w.queueMu.Lock()
-	notified := w.queueVersion != version
-	w.queueMu.Unlock()
-	if notified {
-		t.Fatal("zero-length Write published a queue progress notification")
-	}
-	select {
-	case got := <-result:
-		t.Fatalf("Write returned (%d, %v) before any shard bytes were published", got.n, got.err)
-	default:
-	}
-
-	// Stage the reserved bytes without a notification, then use the public
-	// Write path for the last free byte. Its shard publication is what wakes
-	// the sleeping waiter.
-	stageShardBytes(w, staged)
-	if n, err := w.Write([]byte("a")); n != 1 || err != nil {
-		t.Fatalf("Write of the last free byte returned (%d, %v), expected (1, nil)", n, err)
-	}
-
-	select {
-	case got := <-result:
-		if got.n != 2 || got.err != nil {
-			t.Fatalf("Write returned (%d, %v), expected (2, nil)", got.n, got.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Write did not resume after the staged bytes and the real Write were published")
-	}
-	if got := waitCalls.Load(); got != 2 {
-		t.Errorf("the waiter reached the drain wait %d times, expected one empty scan and one scan of the published bytes", got)
-	}
-
-	finishReserved()
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	expected := append(bytes.Repeat([]byte("a"), limit), 'b', 'b')
-	if !bytes.Equal(content, expected) {
-		t.Errorf("file holds %d bytes, expected %d staged bytes followed by %q", len(content), limit, "bb")
-	}
-}
-
-// TestConcurrentFileWriterDrainWakesSleepingWriter covers a drain that frees
-// enough room for the draining write itself. That early return must still wake
-// a writer sleeping for queue progress before the drainer publishes its own
-// record.
-func TestConcurrentFileWriterDrainWakesSleepingWriter(t *testing.T) {
-	const limit = 1024
-
-	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
-	if err := w.admit(limit); err != nil {
-		t.Fatal(err)
-	}
-	reserved := bytes.Repeat([]byte("r"), limit)
-
-	var finishOnce sync.Once
-	finishReserved := func() { finishOnce.Do(w.finishAdmitted) }
-	t.Cleanup(func() {
-		finishReserved()
-		w.Close()
-	})
-
-	parked := make(chan struct{}, 1)
-	w.queueCond = sync.NewCond(&condUnlockObserver{mu: &w.queueMu, registered: parked})
-
-	result := make(chan writeResult, 1)
-	go func() {
-		n, err := w.Write([]byte("a"))
-		result <- writeResult{n: n, err: err}
-	}()
-
-	select {
-	case <-parked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("A did not sleep for queue progress")
-	}
-
-	// P holds the admitted reservation. P's shard write happens, then P pauses
-	// before the progress notification that publish would send.
-	stageShardBytes(w, reserved)
-
-	// B drains P's bytes and stops before publishing its own record. A must be
-	// woken by the drain's own progress notification, not by a later publish.
-	if !w.awaitDrain(1) {
-		t.Fatal("B's awaitDrain reported that the writer was closing")
-	}
-
-	select {
-	case got := <-result:
-		if got.n != 1 || got.err != nil {
-			t.Fatalf("A returned (%d, %v), expected (1, nil)", got.n, got.err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("A stayed asleep: draining queue progress did not notify waiting writers before publish")
-	}
-
-	finishReserved()
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if expected := append(append([]byte{}, reserved...), 'a'); !bytes.Equal(content, expected) {
-		t.Errorf("file holds %d bytes, expected the %d reserved bytes followed by the woken write", len(content), len(expected))
-	}
-}
-
-// TestConcurrentFileWriterPublishWakesAllQueueWaiters checks that one shard
-// publication resumes every write sleeping for queue progress, not just the
-// next one to take the drain right.
-func TestConcurrentFileWriterPublishWakesAllQueueWaiters(t *testing.T) {
-	const limit = 1024
-
-	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
-	if err := w.admit(limit); err != nil {
-		t.Fatal(err)
-	}
-	reserved := bytes.Repeat([]byte("a"), limit)
-
-	var publishOnce sync.Once
-	publish := func() {
-		publishOnce.Do(func() {
-			publishForTest(w, reserved)
-			w.finishAdmitted()
-		})
-	}
-	t.Cleanup(func() {
-		publish()
-		w.Close()
-	})
-
-	// registered and returned report the real Cond.Wait phases of each writer:
-	// the registration that makes a later broadcast reach it, and the return
-	// that proves it resumed from the wait. Both waiters must be registered
-	// before the single publication, and that publication must resume both, so
-	// one notification has to produce two wait returns.
-	registered := make(chan struct{}, 2)
-	returned := make(chan struct{}, 2)
-	w.queueCond = sync.NewCond(&condUnlockObserver{mu: &w.queueMu, registered: registered, returned: returned})
-
-	results := make(chan writeResult, 2)
-	write := func(p string) {
-		n, err := w.Write([]byte(p))
-		results <- writeResult{n: n, err: err}
-	}
-	go write("b")
-	go write("c")
-
-	requireObserved(t, registered, 2, "writers registered for queue progress")
-
-	// Hold the drain right across the publication, so neither woken waiter can
-	// drain the published bytes and notify the other one: only the publication
-	// may resume both.
-	func() {
-		w.acquireDrain()
-		defer w.releaseDrain()
-
-		publish()
-		requireObserved(t, returned, 2, "waiters resumed from queue progress")
-	}()
-
-	for i := 0; i < 2; i++ {
-		select {
-		case got := <-results:
-			if got.n != 1 || got.err != nil {
-				t.Fatalf("waiter %d returned (%d, %v), expected (1, nil)", i, got.n, got.err)
-			}
-			// The result does not carry the byte, so collect the file order
-			// after Close instead.
-		case <-time.After(5 * time.Second):
-			t.Fatalf("only %d of 2 waiters resumed after publication", i)
-		}
-	}
-
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(content) != limit+2 {
-		t.Fatalf("file holds %d bytes after Close, expected %d", len(content), limit+2)
-	}
-	if !bytes.Equal(content[:limit], reserved) {
-		t.Fatalf("the first %d bytes changed", limit)
-	}
-	tail := content[limit:]
-	if !(tail[0] == 'b' && tail[1] == 'c') && !(tail[0] == 'c' && tail[1] == 'b') {
-		t.Fatalf("the last two bytes are %q, expected one %q and one %q", tail, "b", "c")
-	}
-}
-
-// TestConcurrentFileWriterCloseWakesQueueProgressWaiter checks that Close wakes
-// a write sleeping for shard progress even while another admitted write is
-// paused, and that Close still waits for that admitted write to publish.
-func TestConcurrentFileWriterCloseWakesQueueProgressWaiter(t *testing.T) {
-	const limit = 1024
-
-	path := filepath.Join(t.TempDir(), "test.log")
-	w := newControlledConcurrentFileWriter(t, path, limit)
-	if err := w.admit(limit); err != nil {
-		t.Fatal(err)
-	}
-	reserved := bytes.Repeat([]byte("a"), limit)
-
-	var finishOnce sync.Once
-	finishReserved := func() { finishOnce.Do(w.finishAdmitted) }
-	t.Cleanup(func() {
-		finishReserved()
-		w.Close()
-	})
-
-	// parked reports the Cond.Wait registration, so the writer is already on
-	// the notify list when Close broadcasts queue progress.
-	parked := make(chan struct{}, 1)
-	w.queueCond = sync.NewCond(&condUnlockObserver{mu: &w.queueMu, registered: parked})
-
-	result := make(chan writeResult, 1)
-	go func() {
-		n, err := w.Write([]byte("blocked"))
-		result <- writeResult{n: n, err: err}
-	}()
-
-	requireObserved(t, parked, 1, "writer registered for queue progress")
-
-	closed := make(chan error, 1)
-	go func() { closed <- w.Close() }()
-
-	select {
-	case got := <-result:
-		if got.n != 0 || !errors.Is(got.err, os.ErrClosed) {
-			t.Fatalf("parked Write returned (%d, %v), expected (0, %v)", got.n, got.err, os.ErrClosed)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not wake the waiter parked for queue progress")
-	}
-
-	// Close must still wait for the admitted write that reserved the budget.
-	publishForTest(w, reserved)
-	finishReserved()
-
-	select {
-	case err := <-closed:
-		if err != nil {
-			t.Fatalf("Close failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close did not wait for the admitted write to publish")
-	}
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(content, reserved) {
-		t.Errorf("file holds %d bytes, expected exactly the %d reserved bytes", len(content), len(reserved))
 	}
 }
 

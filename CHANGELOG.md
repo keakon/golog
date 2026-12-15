@@ -71,11 +71,6 @@ All notable changes to this project will be documented in this file.
   the original write error when there is one, and the Handler reports it once.
   The write also cancels the pending timer flush of that failed buffer, so the
   timer cannot report the same latched error again.
-- `ConcurrentFileWriter` no longer rescans empty shard buffers in a tight loop
-  when the queue is full but the admitted writer has not published its bytes
-  yet. A blocked `Write` now returns the drain right and sleeps until a shard
-  publication, released queue budget, the first drain error or `Close` wakes it;
-  one publication resumes every waiter, without polling or a timer.
 - `BufferedFileWriter`, `RotatingFileWriter`, and `TimedRotatingFileWriter`
   now claim a sticky `bufio.Writer` error when `Write` returns it, so their
   timers do not report that error again for the same buffer generation. `Close`
@@ -133,16 +128,22 @@ All notable changes to this project will be documented in this file.
   `NewStderrWriter` for the standard streams. Every other GOOS (for example
   plan9, js/wasm and wasip1) uses the fail-closed implementation and returns
   `ErrUnsupportedPlatform` after their pre-open argument checks pass.
-- `ConcurrentFileWriter` now bounds the bytes queued in its shard buffers by the
-  configured buffer size. When a write would exceed that budget, `Write` drains
-  the pending records synchronously and blocks instead of dropping them; a record
-  larger than the whole budget is written directly after the drain.
-- `ConcurrentFileWriter.Close` now stops new admissions, waits for writes that
-  were already admitted, drains the shard buffers, flushes, and only then closes
-  the file. A `Write` that is blocked on a full queue and not yet admitted
-  returns `os.ErrClosed` once `Close` starts, while admitted writes and any I/O
-  already in progress still complete. Concurrent or repeated calls are serialised
-  and return the first result.
+- `ConcurrentFileWriter` now bounds the bytes queued in its shard buffers. Each
+  shard may hold at most its per-shard budget, the configured buffer size
+  divided by the number of shards (floored at 4 KiB), so the total is bounded by
+  shards × per-shard budget. A shard buffer is allocated with that capacity and
+  never grows. The budget is checked under the shard's own lock, so the write
+  path takes no global lock. When a record does not fit in its shard, `Write`
+  drains all shards synchronously and blocks instead of dropping records; a
+  record larger than the per-shard budget is written directly after the drain.
+- `ConcurrentFileWriter.Close` now stops accepting writes, drains the shard
+  buffers, flushes, and only then closes the file. When `Close` returns nil,
+  every `Write` that returned success is in the file; if the aggregate buffer
+  failed, `Close` returns that error instead. A `Write` that starts after
+  `Close` returns `os.ErrClosed`, and so does one that is waiting to drain a
+  full shard when `Close` starts: `Close` wakes it without waiting for I/O
+  already in progress. Concurrent or repeated calls are serialised and return
+  the first result.
 
 ### Added
 
