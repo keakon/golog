@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        go: [ '1.19', '1.24', '1.25', '1.26' ]
+        go: [ 'minimum', '1.24', '1.25', '1.26', 'stable' ]
         os: [ ubuntu-latest, macos-latest, windows-latest ]
     runs-on: ${{ matrix.os }}
 
@@ -50,7 +50,16 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v6
 
+    - name: Set up Go (minimum)
+      if: ${{ matrix.go == 'minimum' }}
+      uses: actions/setup-go@v6
+      env:
+        GOTOOLCHAIN: local
+      with:
+        go-version-file: go.mod
+
     - name: Set up Go
+      if: ${{ matrix.go != 'minimum' }}
       uses: actions/setup-go@v6
       with:
         go-version: ${{ matrix.go }}
@@ -59,11 +68,11 @@ jobs:
       run: go test -race ./...
 
     - name: Test with coverage
-      if: ${{ matrix.go == '1.26' && matrix.os == 'ubuntu-latest' }}
+      if: ${{ matrix.go == 'stable' && matrix.os == 'ubuntu-latest' }}
       run: go test -covermode=atomic -coverprofile=coverage -benchmem -bench=. . ./log
 
     - name: Upload code coverage report
-      if: ${{ matrix.go == '1.26' && matrix.os == 'ubuntu-latest' }}
+      if: ${{ matrix.go == 'stable' && matrix.os == 'ubuntu-latest' }}
       uses: codecov/codecov-action@v3
       with:
         files: coverage
